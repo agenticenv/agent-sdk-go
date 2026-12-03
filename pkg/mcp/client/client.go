@@ -106,7 +106,11 @@ func (c *Client) Ping(ctx context.Context) error {
 	start := time.Now()
 	c.logger.Debug(ctx, "mcp client: ping start", slog.String("client", c.name))
 	err := c.withSession(ctx, "ping", func(sctx context.Context, sess *sdkmcp.ClientSession) error {
-		return sess.Ping(sctx, nil)
+		err := sess.Ping(sctx, nil)
+		if err != nil && strings.Contains(err.Error(), "not supported in the new protocol") {
+			return nil
+		}
+		return err
 	})
 	if err != nil {
 		c.logger.Warn(ctx, "mcp client: ping failed", slog.String("client", c.name), slog.Duration("elapsed", time.Since(start)), slog.Any("err", err))
