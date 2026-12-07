@@ -1,0 +1,18 @@
+---
+title: "Approvals"
+description: "Pause each tool call on Run and approve or reject it from the terminal"
+---
+
+`agent_with_tools/approval` uses `WithApprovalHandler` so each tool call on `Run` waits until you answer `y` or `n`.
+
+Source: [`examples/agent_with_tools/approval/`](https://github.com/agenticenv/agent-sdk-go/tree/main/examples/agent_with_tools/approval)
+
+## Run
+
+From `examples/`:
+
+```bash
+go run ./agent_with_tools/approval "What is 15 + 27?"
+```
+
+The default policy is require-all. Set `EXAMPLES_AUTO_APPROVE=true` to skip the prompt. See [Approvals](/features/approvals) for stream approval with `AgentStream.Approve`.

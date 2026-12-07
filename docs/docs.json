@@ -60,21 +60,31 @@
               "features/mcp",
               "features/a2a",
               "features/sub-agents",
-              "features/approvals",
-              "features/execution-config",
+              "features/ag-ui-protocol",
               "features/conversation",
               "features/memory",
               "features/retrieval",
               "features/response-format",
-              "features/token-usage",
-              "features/budget",
               "features/reasoning",
-              "features/hooks",
+              "features/model-selection"
+            ]
+          },
+          {
+            "group": "Policy & guardrails",
+            "pages": [
               "features/guardrails",
               "features/action-policy",
+              "features/approvals",
+              "features/hooks"
+            ]
+          },
+          {
+            "group": "Run limits",
+            "pages": [
+              "features/execution-config",
+              "features/budget",
               "features/error-control",
-              "features/model-selection",
-              "features/ag-ui-protocol"
+              "features/token-usage"
             ]
           },
           {
@@ -136,32 +146,24 @@
               "examples/temporal-client",
               "examples/durable-engine",
               "examples/nonblocking-run",
-              "examples/concurrent-runs",
-              "examples/json-response",
-              "examples/reasoning"
+              "examples/concurrent-runs"
             ]
           },
           {
-            "group": "Configuration",
-            "pages": [
-              "examples/execution-config",
-              "examples/agent-with-budget",
-              "examples/error-control",
-              "examples/model-selection"
-            ]
-          },
-          {
-            "group": "Tools & MCP",
+            "group": "Tools & protocols",
             "pages": [
               "examples/tools",
               "examples/workflows",
               "examples/code-execution",
               "examples/mcp-config",
-              "examples/mcp-client"
+              "examples/mcp-client",
+              "examples/a2a-server",
+              "examples/a2a-config",
+              "examples/a2a-client"
             ]
           },
           {
-            "group": "Streaming & AG-UI",
+            "group": "Streaming",
             "pages": [
               "examples/stream",
               "examples/conversation",
@@ -177,21 +179,35 @@
             ]
           },
           {
-            "group": "Observability & Hooks",
+            "group": "Model",
             "pages": [
-              "examples/observability",
-              "examples/hooks",
-              "examples/guardrails",
-              "examples/action-policy",
-              "examples/logs"
+              "examples/json-response",
+              "examples/reasoning",
+              "examples/model-selection"
             ]
           },
           {
-            "group": "A2A",
+            "group": "Policy & guardrails",
             "pages": [
-              "examples/a2a-server",
-              "examples/a2a-config",
-              "examples/a2a-client"
+              "examples/guardrails",
+              "examples/action-policy",
+              "examples/approvals",
+              "examples/hooks"
+            ]
+          },
+          {
+            "group": "Run limits",
+            "pages": [
+              "examples/execution-config",
+              "examples/agent-with-budget",
+              "examples/error-control"
+            ]
+          },
+          {
+            "group": "Observability",
+            "pages": [
+              "examples/observability",
+              "examples/logs"
             ]
           },
           {
