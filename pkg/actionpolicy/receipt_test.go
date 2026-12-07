@@ -95,18 +95,167 @@ func TestReceiptSignVerifyAndLedger(t *testing.T) {
 	}
 
 	esPub, esPriv := mustP256(t)
-	payload := decision.Payload
+	esBody := decisionBody
+	esBody.Identity.KeyID = "p256"
+	payload, err := CanonicalJSON(PrepareReceipt(esBody))
+	if err != nil {
+		t.Fatal(err)
+	}
 	sum := sha256.Sum256(payload)
 	sig, err := ecdsa.SignASN1(rand.Reader, esPriv, sum[:])
 	if err != nil {
 		t.Fatal(err)
 	}
 	esReceipt := decision
+	esReceipt.Payload = payload
 	esReceipt.Alg = AlgES256
 	esReceipt.KeyID = "p256"
 	esReceipt.Signature = sig
 	if _, err := VerifyReceipt(esReceipt, StaticKeys(map[string]crypto.PublicKey{"p256": esPub})); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type chainStep struct {
+	runID, actionID, sessionID string
+}
+
+// signChain signs a decision and outcome per step, chaining the ledger in order.
+func signChain(t *testing.T, signer Signer, steps []chainStep) []SignedReceipt {
+	t.Helper()
+	var state SessionState
+	var out []SignedReceipt
+	for i, step := range steps {
+		at := time.Date(2026, 1, 2, 3, 4, i, 0, time.UTC)
+		body := Receipt{
+			Action:   ReceiptAction{ID: step.actionID, Tool: "echo", Kind: "native", ArgsDigest: DigestText(step.actionID), Timestamp: at},
+			Context:  ReceiptContext{SessionID: step.sessionID, IntentDigest: DigestText("hello"), PriorActionCount: state.Count, LedgerHead: state.Head},
+			Identity: ReceiptIdentity{AgentID: "agent", AgentName: "Agent", KeyID: signer.KeyID(), Verified: true},
+			Decision: ReceiptDecision{Result: ResultAllow, PolicyID: "p", PolicyVersion: "1", PolicyHash: "abc"},
+		}
+		decision, err := Sign(context.Background(), signer, ReceiptID(step.runID, step.actionID, ReceiptTypeDecision), ReceiptTypeDecision, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var entry LedgerEntry
+		state, entry, err = AppendEntry(state, LedgerEntry{ActionID: step.actionID, Tool: "echo", Kind: "native", ArgsDigest: body.Action.ArgsDigest, Decision: ResultAllow, Outcome: OutcomeExecuted, At: at}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outcomeBody := body
+		outcomeBody.Prev = decision.Hash()
+		outcomeBody.Outcome = &ReceiptOutcome{Status: OutcomeExecuted}
+		outcomeBody.Ledger = &entry
+		outcome, err := Sign(context.Background(), signer, ReceiptID(step.runID, step.actionID, ReceiptTypeOutcome), ReceiptTypeOutcome, outcomeBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, decision, outcome)
+	}
+	return out
+}
+
+func TestVerifyReceiptKeyIDAndKeyLength(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewEd25519Signer("agent-key", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := signSample(t, signer, "run", "call-1", ReceiptTypeDecision, "")
+	body.Identity.KeyID = "other-key"
+	mismatched, err := Sign(context.Background(), signer, ReceiptID("run", "call-1", ReceiptTypeDecision), ReceiptTypeDecision, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := StaticKeys(map[string]crypto.PublicKey{"agent-key": pub})
+	if _, err := VerifyReceipt(mismatched, resolver); err == nil || !strings.Contains(err.Error(), "key id") {
+		t.Fatalf("mismatched key id = %v", err)
+	}
+
+	_, valid := signSample(t, signer, "run", "call-1", ReceiptTypeDecision, "")
+	for _, key := range []ed25519.PublicKey{nil, make(ed25519.PublicKey, 5), make(ed25519.PublicKey, ed25519.PublicKeySize+1)} {
+		short := StaticKeys(map[string]crypto.PublicKey{"agent-key": key})
+		if _, err := VerifyReceipt(valid, short); err == nil {
+			t.Fatalf("key of length %d verified", len(key))
+		}
+	}
+}
+
+type boundKeys struct {
+	KeyResolver
+	agent string
+}
+
+func (b boundKeys) AgentID(string) (string, error) { return b.agent, nil }
+
+func TestVerifyReceiptEnvelopeAndAgentBinding(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewEd25519Signer("agent-key", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := StaticKeys(map[string]crypto.PublicKey{"agent-key": pub})
+	body, valid := signSample(t, signer, "run", "call-1", ReceiptTypeDecision, "")
+	if _, err := VerifyReceiptInRun(valid, resolver, "run"); err != nil {
+		t.Fatalf("valid receipt: %v", err)
+	}
+
+	retyped := valid
+	retyped.Type = ReceiptTypeOutcome
+	if _, err := VerifyReceipt(retyped, resolver); err == nil || !strings.Contains(err.Error(), "type") {
+		t.Fatalf("retyped envelope = %v", err)
+	}
+	if _, err := VerifyReceiptInRun(valid, resolver, "other-run"); err == nil || !strings.Contains(err.Error(), "receipt id") {
+		t.Fatalf("mismatched envelope id = %v", err)
+	}
+
+	if _, err := VerifyReceipt(valid, boundKeys{resolver, body.Identity.AgentID}); err != nil {
+		t.Fatalf("bound agent: %v", err)
+	}
+	if _, err := VerifyReceipt(valid, boundKeys{resolver, "intruder"}); err == nil || !strings.Contains(err.Error(), "bound to agent") {
+		t.Fatalf("wrong bound agent = %v", err)
+	}
+}
+
+func TestVerifyLedgerMultiRunTruncationAndSession(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewEd25519Signer("agent-key", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := StaticKeys(map[string]crypto.PublicKey{"agent-key": pub})
+
+	multiRun := signChain(t, signer, []chainStep{
+		{runID: "run-1", actionID: "call_1", sessionID: "conv"},
+		{runID: "run-2", actionID: "call_1", sessionID: "conv"},
+		{runID: "run-2", actionID: "call_2", sessionID: "conv"},
+	})
+	head, err := VerifyLedger(multiRun, resolver)
+	if err != nil || head == "" {
+		t.Fatalf("multi-run colliding ids = %q %v", head, err)
+	}
+	if _, err := VerifyLedger(multiRun[:5], resolver); err == nil || !strings.Contains(err.Error(), "not completed") {
+		t.Fatalf("dangling decision = %v", err)
+	}
+	if _, err := VerifyLedger(multiRun[2:], resolver); err == nil || !strings.Contains(err.Error(), "does not start") {
+		t.Fatalf("prefix-truncated ledger = %v", err)
+	}
+
+	mixed := signChain(t, signer, []chainStep{
+		{runID: "run-1", actionID: "a", sessionID: "conv-1"},
+		{runID: "run-1", actionID: "b", sessionID: "conv-2"},
+	})
+	if _, err := VerifyLedger(mixed, resolver); err == nil || !strings.Contains(err.Error(), "session") {
+		t.Fatalf("mixed sessions = %v", err)
 	}
 }
 

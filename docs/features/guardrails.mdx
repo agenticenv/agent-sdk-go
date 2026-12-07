@@ -60,7 +60,7 @@ if errors.Is(err, agent.ErrGuardrailBlocked) {
 
 A deny is not retried and is not sent to error-control fallback. If `Evaluate` returns an error, or the decision action is empty or unknown, the step fails and retries under that step's policy. That failure is not `ErrGuardrailBlocked`.
 
-An output-stage error retries the whole model call, so the model runs again. Keep output guardrails local, or make them handle their own retries.
+An output guardrail `Evaluate` error is retried up to 3 times against the same model response. Only if those tries still fail does the runtime treat it as a step error, which may call the model again. A deny stays `ErrGuardrailBlocked` and is not retried.
 
 ## Built-in checks
 

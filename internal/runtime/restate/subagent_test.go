@@ -9,6 +9,7 @@ import (
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
 	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
+	"github.com/agenticenv/agent-sdk-go/pkg/actionpolicy"
 	"github.com/agenticenv/agent-sdk-go/pkg/logger"
 	"github.com/agenticenv/agent-sdk-go/pkg/observability"
 	restatesdk "github.com/restatedev/sdk-go"
@@ -115,22 +116,25 @@ func TestValidateAgentName(t *testing.T) {
 func TestDelegateToSubAgent_MaxDepth(t *testing.T) {
 	rt := testRestateRuntime("root")
 	ctx := mocks.NewMockContext(t)
-	content, _, err := rt.delegateToSubAgent(restatesdk.WithMockContext(ctx), AgentLoopInput{
+	content, _, _, err := rt.delegateToSubAgent(restatesdk.WithMockContext(ctx), AgentLoopInput{
 		agentLoopCore: agentLoopCore{SubAgentDepth: 2, MaxSubAgentDepth: 2, RunID: "r"},
 	}, base.ToolCallRequest{ToolName: "child", ToolDisplayName: "Child"},
 		SubAgentRoute{Name: "Child", ServiceName: "AgentLoop_Child"}, func(events.AgentEvent) {})
-	require.NoError(t, err)
+	var failed *base.DelegationFailure
+	require.ErrorAs(t, err, &failed)
+	require.Equal(t, actionpolicy.CauseDepthLimit, failed.Cause)
 	require.Contains(t, content, "maximum nesting depth")
 }
 
 func TestDelegateToSubAgent_EmptyServiceName(t *testing.T) {
 	rt := testRestateRuntime("root")
 	ctx := mocks.NewMockContext(t)
-	content, _, err := rt.delegateToSubAgent(restatesdk.WithMockContext(ctx), AgentLoopInput{
+	content, _, _, err := rt.delegateToSubAgent(restatesdk.WithMockContext(ctx), AgentLoopInput{
 		agentLoopCore: agentLoopCore{MaxSubAgentDepth: 2, RunID: "r"},
 	}, base.ToolCallRequest{ToolName: "child", ToolDisplayName: "Child"},
 		SubAgentRoute{Name: "Child"}, func(events.AgentEvent) {})
-	require.NoError(t, err)
+	var failed *base.DelegationFailure
+	require.ErrorAs(t, err, &failed)
 	require.Contains(t, content, "AgentLoop service is not configured")
 }
 

@@ -8,6 +8,8 @@ import (
 	"github.com/agenticenv/agent-sdk-go/internal/events"
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
 	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
+	"github.com/agenticenv/agent-sdk-go/internal/types"
+	"github.com/agenticenv/agent-sdk-go/pkg/actionpolicy"
 	"github.com/agenticenv/agent-sdk-go/pkg/interfaces"
 	"github.com/google/uuid"
 	restatesdk "github.com/restatedev/sdk-go"
@@ -55,7 +57,7 @@ func buildSubAgentRoutes(specs []*sdkruntime.SubAgentSpec) map[string]SubAgentRo
 	return out
 }
 
-// delegateToSubAgent invokes the child's AgentLoop service and returns its text result.
+// delegateToSubAgent invokes the child's AgentLoop service and returns its text result and action summary.
 // Stream ownership is passed like Temporal's RootWorkflowID: EventTopic + EventLogService
 // point at the parent/root AgentEventLog so the parent's Stream subscriber sees child events.
 // Respects subAgentExecutionPolicy for timeout and retry.
@@ -65,17 +67,19 @@ func (rt *RestateRuntime) delegateToSubAgent(
 	tc base.ToolCallRequest,
 	route SubAgentRoute,
 	emit func(events.AgentEvent),
-) (string, *interfaces.LLMUsage, error) {
+) (string, *interfaces.LLMUsage, *types.ActionSummary, error) {
 	childName := strings.TrimSpace(route.Name)
 	if childName == "" {
 		childName = tc.ToolName
 	}
 	serviceName := strings.TrimSpace(route.ServiceName)
 	if serviceName == "" {
-		return "Sub-agent delegation failed: sub-agent AgentLoop service is not configured.", nil, nil
+		msg := "Sub-agent delegation failed: sub-agent AgentLoop service is not configured."
+		return msg, nil, nil, &base.DelegationFailure{Message: msg}
 	}
 	if input.SubAgentDepth >= input.MaxSubAgentDepth {
-		return fmt.Sprintf("Sub-agent delegation refused: maximum nesting depth (%d) reached.", input.MaxSubAgentDepth), nil, nil
+		msg := fmt.Sprintf("Sub-agent delegation refused: maximum nesting depth (%d) reached.", input.MaxSubAgentDepth)
+		return msg, nil, nil, &base.DelegationFailure{Message: msg, Cause: actionpolicy.CauseDepthLimit}
 	}
 
 	query := base.SubAgentQuery(tc.Args)
@@ -109,7 +113,7 @@ func (rt *RestateRuntime) delegateToSubAgent(
 			sdkruntime.ExecutionPolicy{MaxAttempts: 1},
 			func(restatesdk.RunContext) (string, error) { return uuid.New().String(), nil })
 		if idErr != nil {
-			return "", nil, idErr
+			return "", nil, nil, idErr
 		}
 
 		childReq := AgentLoopRequest{
@@ -123,6 +127,7 @@ func (rt *RestateRuntime) delegateToSubAgent(
 				MaxSubAgentDepth: input.MaxSubAgentDepth,
 				SubAgentRoutes:   route.ChildRoutes,
 				MemoryScope:      base.SubAgentScope(input.MemoryScope, childName),
+				Action:           rt.childActionContext(input, tc, query),
 			},
 			AgentName:        childName,
 			LLMStreamEnabled: input.StreamingEnabled,
@@ -132,9 +137,9 @@ func (rt *RestateRuntime) delegateToSubAgent(
 		resp, err := rt.invokeSubAgentHandler(ctx, serviceName, handler, childReq, policy.Timeout)
 		if err == nil {
 			if resp == nil || resp.Result == nil {
-				return "", nil, nil
+				return "", nil, nil, nil
 			}
-			return resp.Result.Content, resp.Result.LLMUsage, nil
+			return resp.Result.Content, resp.Result.LLMUsage, resp.Result.Actions, nil
 		}
 		lastErr = err
 		if attempt >= attempts {
@@ -142,7 +147,8 @@ func (rt *RestateRuntime) delegateToSubAgent(
 		}
 		if backoff > 0 {
 			if sleepErr := restatesdk.Sleep(ctx, backoff); sleepErr != nil {
-				return "Sub-agent execution failed: " + sleepErr.Error(), nil, nil
+				msg := "Sub-agent execution failed: " + sleepErr.Error()
+				return msg, nil, nil, &base.DelegationFailure{Message: msg}
 			}
 			next := time.Duration(float64(backoff) * policy.Retry.BackoffCoefficient)
 			if policy.Retry.MaximumInterval > 0 && next > policy.Retry.MaximumInterval {
@@ -153,9 +159,10 @@ func (rt *RestateRuntime) delegateToSubAgent(
 		}
 	}
 	if lastErr == nil {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
-	return "Sub-agent execution failed: " + lastErr.Error(), nil, nil
+	msg := "Sub-agent execution failed: " + lastErr.Error()
+	return msg, nil, nil, &base.DelegationFailure{Message: msg}
 }
 
 // invokeSubAgentHandler calls the child's AgentLoop service synchronously, optionally

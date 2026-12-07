@@ -12,6 +12,10 @@ const (
 	// StageInput runs once on the user prompt, before history, memory, and retrieval.
 	StageInput Stage = "input"
 	// StageOutput runs on each LLM response after AfterLLM hooks.
+	// It checks assistant text only. When streaming, text deltas are held until it passes,
+	// but reasoning (ThinkingDelta) events are emitted as they arrive, before it runs,
+	// and are not withdrawn on a deny.
+	// An evaluate error is retried a few times against the same response; the LLM is not called again.
 	StageOutput Stage = "output"
 )
 

@@ -625,3 +625,93 @@ func TestDurable_CircuitBreaker_PersistsTrippedState(t *testing.T) {
 	restored := base.NewCircuitBreakerFromState(rt.AgentConfig.ErrorControl, snap)
 	require.True(t, restored.IsTripped("boom", time.Now()), "replayed breaker state must stay tripped")
 }
+
+func TestDurable_SubAgentRetrySucceedsOnSecondAttempt(t *testing.T) {
+	childClient := &seqLLMClient{
+		errs: []error{errors.New("child down")},
+		responses: []*interfaces.LLMResponse{
+			nil,
+			{Content: "child done"},
+		},
+	}
+	child, err := NewLocalRuntime(
+		testNoDurability(),
+		WithLogger(logger.NoopLogger()),
+		WithAgentSpec(sdkruntime.AgentSpec{Name: "child", SystemPrompt: "sys"}),
+		WithAgentConfig(sdkruntime.AgentConfig{
+			LLM: sdkruntime.AgentLLM{Client: childClient},
+			Limits: sdkruntime.AgentLimits{
+				MaxIterations: 3,
+				Timeout:       10 * time.Second,
+			},
+			ExecutionConfigs: sdkruntime.ExecutionConfigs{
+				LLM: sdkruntime.ExecutionConfig{MaxAttempts: 1},
+			},
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(child.Close)
+
+	parentClient := &seqLLMClient{responses: []*interfaces.LLMResponse{
+		{ToolCalls: []*interfaces.ToolCall{{
+			ToolCallID: "c1",
+			ToolName:   "research",
+			Args:       map[string]any{"query": "look"},
+		}}},
+		{Content: "parent done"},
+	}}
+	parent := newDurableRT(t, parentClient, "parent")
+	parent.AgentConfig.ExecutionConfigs.SubAgent = sdkruntime.ExecutionConfig{MaxAttempts: 2}
+
+	handle, err := parent.Run(context.Background(), &sdkruntime.RunRequest{
+		UserPrompt:       "go",
+		MaxSubAgentDepth: 2,
+		Tools:            []interfaces.Tool{stubTool{name: "research"}},
+		SubAgents: []*sdkruntime.SubAgentSpec{{
+			Name:     "child",
+			ToolName: "research",
+			Runtime:  child,
+		}},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	result, err := handle.Get(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "parent done", result.Content)
+	require.Equal(t, 2, childClient.call)
+}
+
+type docRetriever struct{}
+
+func (docRetriever) Name() string { return "docs" }
+func (docRetriever) Search(context.Context, string) ([]interfaces.Document, error) {
+	return []interfaces.Document{{Content: "fact"}}, nil
+}
+
+func TestDurable_RetrieverPrefetchJournaled(t *testing.T) {
+	rt, err := NewLocalRuntime(
+		WithLogger(logger.NoopLogger()),
+		WithAgentSpec(sdkruntime.AgentSpec{Name: "prefetch-journal-agent", SystemPrompt: "sys"}),
+		WithAgentConfig(sdkruntime.AgentConfig{
+			LLM:        sdkruntime.AgentLLM{Client: &seqLLMClient{responses: []*interfaces.LLMResponse{{Content: "ok"}}}},
+			Limits:     sdkruntime.AgentLimits{MaxIterations: 5, Timeout: 30 * time.Second},
+			Retrievers: sdkruntime.AgentRetrievers{Retrievers: []interfaces.Retriever{docRetriever{}}, Mode: types.RetrieverModePrefetch},
+		}),
+		WithLocalConfig(&LocalConfig{DataDir: t.TempDir()}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(rt.Close)
+
+	handle, err := rt.Run(context.Background(), &sdkruntime.RunRequest{UserPrompt: "go"})
+	require.NoError(t, err)
+	_, err = handle.Get(context.Background())
+	require.NoError(t, err)
+
+	rec, ok, err := rt.engine.GetStep(context.Background(), rt.taskID, handle.ID(), "retriever-prefetch")
+	require.NoError(t, err)
+	require.True(t, ok, "durable journal must persist retriever-prefetch")
+	var res base.RetrieverResult
+	require.NoError(t, json.Unmarshal(rec.Result, &res))
+	require.Contains(t, res.Context, "fact")
+}

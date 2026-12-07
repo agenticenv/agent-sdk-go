@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
 	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
+	"github.com/agenticenv/agent-sdk-go/pkg/actionpolicy"
 	"github.com/agenticenv/agent-sdk-go/pkg/interfaces"
 	restatesdk "github.com/restatedev/sdk-go"
 	"github.com/restatedev/sdk-go/x/mocks"
@@ -284,6 +286,33 @@ func TestExecuteWithPolicy(t *testing.T) {
 	require.Contains(t, err.Error(), "boom")
 }
 
+func TestExecuteWithPolicy_NonRetryableStepErrorsAreTerminal(t *testing.T) {
+	for _, sentinel := range []error{base.ErrLLMSelectAbort, types.ErrActionPolicyUnavailable, actionpolicy.ErrSessionConflict} {
+		ctx := mocks.NewMockContext(t)
+		attempts := 0
+		ctx.On("Run", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(
+			func(fn func(restatesdk.RunContext) (any, error), _ any, _ ...restatesdk.RunOption) restatesdk.TerminalError {
+				for range 3 {
+					attempts++
+					if _, err := fn(ctx); restatesdk.IsTerminalError(err) {
+						return restatesdk.ToTerminalError(err)
+					}
+				}
+				return restatesdk.ToTerminalError(errors.New("retries exhausted"))
+			})
+		_, err := executeWithPolicy(restatesdk.WithMockContext(ctx), "step", sdkruntime.ExecutionPolicy{MaxAttempts: 3},
+			func(restatesdk.RunContext) (int, error) { return 0, fmt.Errorf("wrapped: %w", sentinel) })
+		require.Equal(t, 1, attempts, "sentinel %v must not be retried", sentinel)
+		require.ErrorIs(t, err, sentinel)
+		require.True(t, isApplicationLoopError(err))
+
+		terminal := terminalLoopError(err)
+		require.True(t, restatesdk.IsTerminalError(terminal))
+		require.ErrorIs(t, terminal, sentinel)
+		require.ErrorIs(t, mapInvocationError(errors.New(terminal.Error())), sentinel)
+	}
+}
+
 func TestExecuteWithPolicyErr(t *testing.T) {
 	ctx := mocks.NewMockContext(t)
 	expectRunExecutes(ctx, 1).Once()
@@ -327,7 +356,7 @@ func TestExecuteToolsParallel_Empty(t *testing.T) {
 	rt := testRestateRuntime("a")
 	out, err := rt.executeToolsParallel(restatesdk.WithMockContext(mocks.NewMockContext(t)),
 		AgentLoopInput{}, "m", 0, nil,
-		sdkruntime.ResolveExecutionPolicies(sdkruntime.ExecutionConfigs{}), func(events.AgentEvent) {})
+		sdkruntime.ResolveExecutionPolicies(sdkruntime.ExecutionConfigs{}), func(events.AgentEvent) {}, nil)
 	require.NoError(t, err)
 	require.Nil(t, out)
 }

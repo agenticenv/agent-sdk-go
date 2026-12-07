@@ -5,10 +5,11 @@ import (
 	"fmt"
 
 	"github.com/agenticenv/agent-sdk-go/internal/events"
+	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
 )
 
-// ErrNotApprovalCustomEvent means the CUSTOM event name is not tool, delegation, or budget approval.
+// ErrNotApprovalCustomEvent means the CUSTOM event name is not tool, delegation, budget approval, or an action deferral.
 var ErrNotApprovalCustomEvent = errors.New("restate: custom event is not a recognized approval kind")
 
 func toolApprovalFromEventValue(ev events.AgentCustomEventApprovalValue) types.ToolApprovalRequestValue {
@@ -68,6 +69,13 @@ func prepareApprovalFromCustomEvent(ev *events.AgentCustomEvent) (req *types.App
 		}
 		v := budgetApprovalFromEventValue(raw)
 		return &types.ApprovalRequest{Name: types.ApprovalRequestNameBudget, Value: v}, v.ApprovalToken, nil
+	case events.AgentCustomEventNameActionDeferred:
+		v, err := base.ParseActionDeferredEvent(ev)
+		if err != nil {
+			return nil, "", err
+		}
+		v.Args = cloneArgsMap(v.Args)
+		return &types.ApprovalRequest{Name: types.ApprovalRequestNameDeferral, Value: v}, v.ApprovalToken, nil
 	default:
 		return nil, "", ErrNotApprovalCustomEvent
 	}

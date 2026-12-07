@@ -41,6 +41,10 @@ var _ EventBus = (*Inmem)(nil)
 
 // Publish sends a copy of data to all subscribers of channel.
 //
+// Sends are non-blocking: a subscriber whose buffer is full has the event dropped, so a
+// consumer that stops reading can never stall publishers or (via the held RLock) block
+// Subscribe/Unsubscribe/Close.
+//
 // Holds RLock for the whole call (snapshot + every send), not just the snapshot: this is
 // what keeps Unsubscribe/Close from calling close(ch) on a channel this call is still
 // writing to (see the Inmem.mu doc). Without that, a subscriber unsubscribing mid-publish
@@ -57,12 +61,16 @@ func (c *Inmem) Publish(ctx context.Context, channel string, data []byte) error 
 
 	c.logger.Debug(ctx, "eventbus publish", slog.String("channel", channel), slog.Int("payloadLen", len(data)))
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	payload := append([]byte(nil), data...)
 	for _, ch := range subs {
 		select {
 		case ch <- payload:
-		case <-ctx.Done():
-			return ctx.Err()
+		default:
+			c.logger.Warn(ctx, "eventbus subscriber buffer full; dropping event",
+				slog.String("channel", channel))
 		}
 	}
 	return nil

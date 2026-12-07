@@ -195,6 +195,8 @@ func (rt *TemporalRuntime) Start(ctx context.Context) error {
 	w.RegisterActivityWithOptions(rt.AgentActionSessionActivity, activity.RegisterOptions{Name: "AgentActionSessionActivity"})
 	w.RegisterActivityWithOptions(rt.AgentActionGateActivity, activity.RegisterOptions{Name: "AgentActionGateActivity"})
 	w.RegisterActivityWithOptions(rt.AgentActionRecordActivity, activity.RegisterOptions{Name: "AgentActionRecordActivity"})
+	w.RegisterActivityWithOptions(rt.AgentActionToolExecuteActivity, activity.RegisterOptions{Name: "AgentActionToolExecuteActivity"})
+	w.RegisterActivityWithOptions(rt.AgentActionDeferralActivity, activity.RegisterOptions{Name: "AgentActionDeferralActivity"})
 	w.RegisterActivityWithOptions(rt.AgentWorkflowCleanupActivity, activity.RegisterOptions{Name: "AgentWorkflowCleanupActivity"})
 	// PublishStreamEventActivity: used by sub-agent workflows to forward events to the root WorkflowStream.
 	w.RegisterActivityWithOptions(rt.PublishStreamEventActivity, activity.RegisterOptions{Name: "PublishStreamEventActivity"})
@@ -455,6 +457,7 @@ func (rt *TemporalRuntime) Run(ctx context.Context, req *runtime.RunRequest) (ru
 		SubAgentRoutes:   buildSubAgentRoutes(req.SubAgents),
 		MaxSubAgentDepth: req.MaxSubAgentDepth,
 		LLMClient:        req.LLMClient,
+		Action:           base.ActionRunContext{Requester: req.Requester},
 	}
 
 	if !rt.skipHasWorkersPrecheck() {
@@ -546,9 +549,12 @@ func (rt *TemporalRuntime) subscribeApprovalEvents(
 	return streamClient, approvalCh, subscribeCancel
 }
 
+// approvalResponse is one answer from the approval handler. resolution is set
+// when the handler resolved an action deferral with [types.ApprovalRequest.Resolve].
 type approvalResponse struct {
 	approvalToken string
 	status        types.ApprovalStatus
+	resolution    *types.ActionResolution
 }
 
 // driveRun watches the run until [runHandle.Done], delivering approvals when configured.
@@ -639,11 +645,23 @@ func (rt *TemporalRuntime) driveRun(
 				// that only the owner process should handle approvals.
 				return nil
 			}
+			if _, ok := base.ActionTokenRaw(token); ok {
+				apprReq.Resolve = func(res types.ActionResolution) error {
+					approvalResponseCh <- approvalResponse{approvalToken: token, status: res.Status, resolution: &res}
+					return nil
+				}
+			}
 			approvalCtx, cancel := context.WithTimeout(runCtx, rt.AgentConfig.Limits.ApprovalTimeout)
 			rt.approvalHandler(approvalCtx, apprReq)
 			cancel()
 		case resp := <-approvalResponseCh:
-			if err := rt.approve(runCtx, resp.approvalToken, resp.status); err != nil {
+			var err error
+			if resp.resolution != nil {
+				err = rt.resolve(runCtx, resp.approvalToken, *resp.resolution)
+			} else {
+				err = rt.approve(runCtx, resp.approvalToken, resp.status)
+			}
+			if err != nil {
 				if errors.Is(err, types.ErrApprovalAlreadyResolved) {
 					rt.logger.Debug(runCtx, "runtime approval already resolved",
 						slog.String("scope", "runtime"))
@@ -800,6 +818,7 @@ func (rt *TemporalRuntime) Stream(ctx context.Context, req *runtime.RunRequest) 
 		SubAgentRoutes:   buildSubAgentRoutes(req.SubAgents),
 		MaxSubAgentDepth: req.MaxSubAgentDepth,
 		LLMClient:        req.LLMClient,
+		Action:           base.ActionRunContext{Requester: req.Requester},
 	}
 
 	// Fail fast when no pollers are on the task queue (skipped for embedded local workers).

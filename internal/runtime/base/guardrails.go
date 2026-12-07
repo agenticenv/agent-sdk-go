@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/agenticenv/agent-sdk-go/internal/types"
 	"github.com/agenticenv/agent-sdk-go/pkg/guardrail"
@@ -13,6 +14,12 @@ import (
 )
 
 const guardrailActionError = "error"
+
+// outputGuardrailAttempts bounds evaluate attempts for one output guardrail on one LLM response.
+const outputGuardrailAttempts = 3
+
+// outputGuardrailRetryDelay is multiplied by the attempt number between output guardrail retries.
+var outputGuardrailRetryDelay = 50 * time.Millisecond
 
 // ApplyInputGuardrailsInput is the user prompt and the ids written on the evaluation record.
 type ApplyInputGuardrailsInput struct {
@@ -46,7 +53,7 @@ func (rt *Runtime) ApplyInputGuardrails(ctx context.Context, in ApplyInputGuardr
 
 // evaluateGuardrails runs guardrails that declare in.Stage, in registration order.
 // A modify is the text the next guardrail sees. The first deny stops the chain.
-// An evaluate error, an empty action, or an unknown action is an ordinary step error.
+// An evaluate error (including a panic), an empty action, or an unknown action is an ordinary step error.
 func (rt *Runtime) evaluateGuardrails(ctx context.Context, log logger.Logger, in guardrail.Input) (string, error) {
 	text := in.Text
 	for _, g := range rt.AgentConfig.Guardrails {
@@ -55,7 +62,7 @@ func (rt *Runtime) evaluateGuardrails(ctx context.Context, log logger.Logger, in
 		}
 		evalIn := in
 		evalIn.Text = text
-		dec, err := g.Evaluate(ctx, evalIn)
+		dec, err := rt.evaluateGuardrailWithRetry(ctx, log, g, evalIn)
 		if err != nil {
 			rt.recordGuardrailDecision(ctx, log, guardrailDecision{
 				Guardrail: g.Name(),
@@ -86,6 +93,40 @@ func (rt *Runtime) evaluateGuardrails(ctx context.Context, log logger.Logger, in
 		}
 	}
 	return text, nil
+}
+
+// evaluateGuardrailWithRetry retries an output-stage evaluate error against the same text.
+// The LLM response is reused, so a guardrail flake does not call the model again.
+// Each failed attempt except the last is recorded here; the caller records the last one.
+func (rt *Runtime) evaluateGuardrailWithRetry(ctx context.Context, log logger.Logger, g guardrail.Guardrail, in guardrail.Input) (guardrail.Decision, error) {
+	attempts := 1
+	if in.Stage == guardrail.StageOutput {
+		attempts = outputGuardrailAttempts
+	}
+	for attempt := 1; ; attempt++ {
+		dec, err := evaluateGuardrail(ctx, g, in)
+		if err == nil || attempt >= attempts || ctx.Err() != nil {
+			return dec, err
+		}
+		rt.recordGuardrailDecision(ctx, log, decisionFrom(g.Name(), in, guardrailActionError, err.Error()))
+		select {
+		case <-ctx.Done():
+			return dec, err
+		case <-time.After(time.Duration(attempt) * outputGuardrailRetryDelay):
+		}
+	}
+}
+
+// evaluateGuardrail runs one guardrail and turns a panic into an evaluate error.
+// The caller records guardrailActionError telemetry for that error.
+func evaluateGuardrail(ctx context.Context, g guardrail.Guardrail, in guardrail.Input) (dec guardrail.Decision, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			dec = guardrail.Decision{}
+			err = fmt.Errorf("guardrail %q panicked: %v", g.Name(), rec)
+		}
+	}()
+	return g.Evaluate(ctx, in)
 }
 
 type guardrailDecision struct {

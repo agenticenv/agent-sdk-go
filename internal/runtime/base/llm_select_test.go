@@ -61,6 +61,29 @@ func TestResolveLLM_PinnedPrimarySkipsSelector(t *testing.T) {
 	require.Equal(t, 0, calls)
 }
 
+func TestResolveLLM_SelectorCannotMutateRequest(t *testing.T) {
+	primary := &stubLLMClient{resp: &interfaces.LLMResponse{Content: "primary"}}
+	rt := newTestRuntime(sdkruntime.AgentConfig{
+		LLM: sdkruntime.AgentLLM{Client: primary},
+		LLMSelector: &sdkruntime.LLMSelectorConfig{
+			Select: func(_ context.Context, info sdkruntime.LLMSelectInfo) (string, error) {
+				info.Request.Messages[0].Content = "mutated"
+				info.Request.Tools[0].Name = "mutated"
+				return "", nil
+			},
+		},
+	})
+	req := &interfaces.LLMRequest{
+		Messages: []interfaces.Message{{Role: interfaces.MessageRoleUser, Content: "hi"}},
+		Tools:    []interfaces.ToolSpec{{Name: "search"}},
+	}
+
+	_, _, err := rt.resolveLLMClientForCall(context.Background(), ExecuteLLMInput{Logger: noopLog()}, req)
+	require.NoError(t, err)
+	require.Equal(t, "hi", req.Messages[0].Content)
+	require.Equal(t, "search", req.Tools[0].Name)
+}
+
 func TestResolveLLM_NamedEmptyAndFallback(t *testing.T) {
 	primary := &stubLLMClient{resp: &interfaces.LLMResponse{Content: "primary"}}
 	local := &stubLLMClient{resp: &interfaces.LLMResponse{Content: "local"}}

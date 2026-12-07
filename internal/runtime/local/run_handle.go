@@ -6,7 +6,9 @@ import (
 	"sync"
 
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
+	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
+	"github.com/agenticenv/agent-sdk-go/pkg/actionpolicy"
 	durable "github.com/agenticenv/durable-go"
 )
 
@@ -160,6 +162,7 @@ func (h *runHandle) Done() <-chan struct{} { return h.doneCh }
 //     errors.Is cannot match. See durable-go's ErrRunCancelled doc.
 //   - other err → Failed (including context.DeadlineExceeded / timeouts)
 func (h *runHandle) markDone(res *types.AgentRunResult, err error) {
+	err = restoreRunError(err)
 	h.mu.Lock()
 	h.res = res
 	h.err = err
@@ -184,4 +187,13 @@ func (h *runHandle) markDone(res *types.AgentRunResult, err error) {
 	h.doneOnce.Do(func() {
 		close(h.doneCh)
 	})
+}
+
+// restoreRunError re-wraps SDK sentinels lost when a run reloaded from disk
+// reconstructs its error via errors.New(info.Error).
+func restoreRunError(err error) error {
+	err = types.RestoreGuardrailBlocked(err)
+	err = types.RestoreActionPolicyUnavailable(err)
+	err = actionpolicy.RestoreSessionConflict(err)
+	return base.RestoreLLMSelectAbort(err)
 }

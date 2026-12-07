@@ -68,12 +68,24 @@ type Session struct {
 	// Intent is the root user prompt. Delegated runs keep the parent's intent.
 	Intent string
 	// Task is this run's prompt. A delegated run uses the delegated query.
-	Task        string
+	Task string
+	// Turns is the most recent conversation history loaded for this run, oldest first,
+	// capped at [MaxTurns]. It excludes the current prompt, which is in Task.
+	Turns       []Turn
 	Actions     []PriorAction
 	ActionCount int
 	Labels      []string
 	Delegation  []Hop
 	LedgerHead  string
+}
+
+// MaxTurns caps [Session.Turns] so durable payloads stay bounded.
+const MaxTurns = 8
+
+// Turn is one user or assistant message from the conversation history.
+type Turn struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
 }
 
 // PriorAction is one earlier tool call in this session, oldest first.
@@ -143,7 +155,25 @@ func cloneArgs(in map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		out[k] = v
+		out[k] = cloneValue(v)
 	}
 	return out
+}
+
+func cloneValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		return cloneArgs(t)
+	case []any:
+		if t == nil {
+			return t
+		}
+		out := make([]any, len(t))
+		for i, item := range t {
+			out[i] = cloneValue(item)
+		}
+		return out
+	default:
+		return v
+	}
 }

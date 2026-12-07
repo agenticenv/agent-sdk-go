@@ -957,6 +957,13 @@ func buildAgentConfig(opts []Option) (*agentConfig, error) {
 	if c.approvalTimeout > types.MaxApprovalTimeout {
 		return nil, fmt.Errorf("approvalTimeout (%v) exceeds max (%v)", c.approvalTimeout, types.MaxApprovalTimeout)
 	}
+	if c.actionPolicy != nil {
+		if d := c.actionPolicy.DeferTimeout; d >= c.timeout {
+			return nil, fmt.Errorf("actionPolicy.DeferTimeout (%v) must be less than agent timeout (%v)", d, c.timeout)
+		} else if d > types.MaxApprovalTimeout {
+			return nil, fmt.Errorf("actionPolicy.DeferTimeout (%v) exceeds max (%v)", d, types.MaxApprovalTimeout)
+		}
+	}
 
 	if c.maxIterations <= 0 {
 		c.maxIterations = defaultMaxIterations
@@ -1802,6 +1809,7 @@ func actionPolicyFingerprint(cfg *actionpolicy.Config) string {
 		ContextWindow   int    `json:"contextWindow"`
 		RequireVerified bool   `json:"requireVerified"`
 		HasSessionStore bool   `json:"hasSessionStore"`
+		HasRedactArgs   bool   `json:"hasRedactArgs"`
 	}{
 		PolicyID: resolved.Policy.ID(), Version: resolved.Policy.Version(), Hash: resolved.Policy.Hash(),
 		AgentID: resolved.AgentID, KeyID: resolved.Signer.KeyID(), Algorithm: resolved.Signer.Algorithm(),
@@ -1809,6 +1817,7 @@ func actionPolicyFingerprint(cfg *actionpolicy.Config) string {
 		EvaluateTimeout: resolved.EvaluateTimeout.Nanoseconds(), MaxDeferrals: resolved.MaxDeferrals,
 		ContextWindow: resolved.ContextWindow, RequireVerified: resolved.RequireVerifiedIdentity,
 		HasSessionStore: resolved.SessionStore != nil,
+		HasRedactArgs:   resolved.RedactArgs != nil,
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {

@@ -152,6 +152,7 @@ func (h *streamHandle) runPullLoop(ctx context.Context, fromOffset int64, outCh 
 			return true
 		}
 
+		batchStart := offset
 		// Advance offset regardless of whether there are messages.
 		offset = resp.NextOffset
 
@@ -181,7 +182,7 @@ func (h *streamHandle) runPullLoop(ctx context.Context, fromOffset int64, outCh 
 
 		emptyAfterDone = 0
 		// Messages in this Pull batch start at the request offset (absolute PubSub index).
-		msgOffset := offset
+		msgOffset := batchStart
 		for _, raw := range resp.Messages {
 			ev, decErr := events.EventFromJSON(raw)
 			if decErr != nil {

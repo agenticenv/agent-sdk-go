@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/agenticenv/agent-sdk-go/internal/eventbus"
 	"github.com/agenticenv/agent-sdk-go/internal/events"
@@ -127,6 +128,8 @@ func NewLocalRuntime(opts ...Option) (*LocalRuntime, error) {
 	return r, nil
 }
 
+const lifecyclePublishTimeout = 5 * time.Second
+
 // localChannelName returns the eventbus channel name for one run.
 func localChannelName(runID string) string {
 	return "agent-event-" + runID
@@ -140,26 +143,77 @@ func (rt *LocalRuntime) subscribeToAgentEvents(ctx context.Context, channel stri
 		return nil, nil, fmt.Errorf("local: subscribe to channel %q: %w", channel, err)
 	}
 	outCh := make(chan events.AgentEvent, 64)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	closeAll := func() error {
+		stopOnce.Do(func() { close(stop) })
+		return closeFn()
+	}
+	decode := func(data []byte) events.AgentEvent {
+		ev, err := events.EventFromJSON(data)
+		if err != nil {
+			rt.logger.Warn(ctx, "local: failed to decode agent event",
+				slog.String("scope", "runtime"),
+				slog.Any("error", err))
+			return nil
+		}
+		return ev
+	}
+	// drain forwards already-buffered events (e.g. a terminal RUN_FINISHED published just
+	// before closeSub) while outCh has room, so stop/cancel never discards events that fit.
+	drain := func(pending events.AgentEvent) {
+		select {
+		case outCh <- pending:
+		default:
+			return
+		}
+		for {
+			select {
+			case data, ok := <-rawCh:
+				if !ok {
+					return
+				}
+				if ev := decode(data); ev != nil {
+					select {
+					case outCh <- ev:
+					default:
+						return
+					}
+				}
+			default:
+				return
+			}
+		}
+	}
 	go func() {
 		defer close(outCh)
 		for data := range rawCh {
-			ev, err := events.EventFromJSON(data)
-			if err != nil {
-				rt.logger.Warn(ctx, "local: failed to decode agent event",
-					slog.String("scope", "runtime"),
-					slog.Any("error", err))
+			ev := decode(data)
+			if ev == nil {
 				continue
 			}
-			if ev != nil {
-				outCh <- ev
+			select {
+			case outCh <- ev:
+				continue
+			default:
+			}
+			select {
+			case outCh <- ev:
+			case <-ctx.Done():
+				drain(ev)
+				return
+			case <-stop:
+				drain(ev)
+				return
 			}
 		}
 	}()
-	return outCh, closeFn, nil
+	return outCh, closeAll, nil
 }
 
 // publishLifecycleEvent publishes a lifecycle event (RUN_STARTED, RUN_FINISHED, RUN_ERROR) to the
-// run channel. Uses context.Background so a cancelled runCtx never drops the terminal event.
+// run channel. Uses a fresh bounded context (not runCtx) so a cancelled run never drops the
+// terminal event, while a stuck publish still cannot hang the caller.
 func (rt *LocalRuntime) publishLifecycleEvent(channel string, ev events.AgentEvent) {
 	if rt.eventbus == nil || channel == "" || ev == nil {
 		return
@@ -168,7 +222,9 @@ func (rt *LocalRuntime) publishLifecycleEvent(channel string, ev events.AgentEve
 	if err != nil {
 		return
 	}
-	if err := rt.eventbus.Publish(context.Background(), channel, data); err != nil {
+	pubCtx, cancel := context.WithTimeout(context.Background(), lifecyclePublishTimeout)
+	defer cancel()
+	if err := rt.eventbus.Publish(pubCtx, channel, data); err != nil {
 		rt.logger.Warn(context.Background(), "local: lifecycle event publish failed",
 			slog.String("scope", "runtime"),
 			slog.String("channel", channel),
@@ -664,26 +720,7 @@ func (rt *LocalRuntime) setEventBus(bus eventbus.EventBus) {
 	rt.ownsEventBus = false
 }
 
-// shareEventBusWithSubAgents sets this runtime's event bus on each nested LocalRuntime
-// in the SubAgentSpec tree. Called from Run and Stream with req.SubAgents.
-func (rt *LocalRuntime) shareEventBusWithSubAgents(subAgents []*sdkruntime.SubAgentSpec) {
-	for _, sub := range subAgents {
-		if sub != nil {
-			shareEventBusWithSubAgent(rt.eventbus, sub)
-		}
-	}
-}
-
-// shareEventBusWithSubAgent sets bus on sub.Runtime when it is a *LocalRuntime,
-// then recurses into Children.
-func shareEventBusWithSubAgent(bus eventbus.EventBus, sub *sdkruntime.SubAgentSpec) {
-	if sub == nil || bus == nil {
-		return
-	}
-	if lr, ok := sub.Runtime.(*LocalRuntime); ok {
-		lr.setEventBus(bus)
-	}
-	for _, child := range sub.Children {
-		shareEventBusWithSubAgent(bus, child)
-	}
-}
+// shareEventBusWithSubAgents does not modify sub-agent runtimes.
+// The parent bus is passed per run on AgentLoopInput so concurrent runs cannot
+// race on a shared sub-agent's eventbus or ownsEventBus fields.
+func (rt *LocalRuntime) shareEventBusWithSubAgents([]*sdkruntime.SubAgentSpec) {}

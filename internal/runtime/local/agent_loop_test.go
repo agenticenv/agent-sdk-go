@@ -1067,11 +1067,12 @@ func TestExecuteSingleTool_ApprovalTimeout(t *testing.T) {
 	require.NoError(t, err)
 	tools := []interfaces.Tool{tool}
 
-	_, err = rt.executeSingleTool(context.Background(),
+	msg, err := rt.executeSingleTool(context.Background(),
 		AgentLoopInput{ChannelName: "some-channel", Tools: tools}, "msg", 0, 0,
 		testToolCallNeedsApproval("c1", "guarded"), rt.executionPolicies(), noopEmit, nil)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "tool approval timed out")
+	require.NoError(t, err)
+	require.Equal(t, msgToolApprovalTimedOut, msg.message.Content)
+	require.False(t, msg.failed)
 }
 
 func TestExecuteSingleTool_ApprovalContextCancel(t *testing.T) {

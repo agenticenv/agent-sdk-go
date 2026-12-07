@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/contrib/workflowstreams"
 	"go.temporal.io/sdk/converter"
 	temporalmocks "go.temporal.io/sdk/mocks"
@@ -1584,6 +1588,32 @@ func TestGuardrailActivityError_PassesOtherErrors(t *testing.T) {
 	require.Nil(t, guardrailActivityError(nil))
 }
 
+func TestAgentLLMActivity_SelectAbortIsNonRetryableAndRestored(t *testing.T) {
+	rt := testRuntimeForWorkflow(t)
+	calls := 0
+	rt.AgentConfig.LLMSelector = &sdkruntime.LLMSelectorConfig{
+		Select: func(context.Context, sdkruntime.LLMSelectInfo) (string, error) {
+			calls++
+			return "", errors.New("refuse")
+		},
+	}
+	actEnv := newActivityTestEnv(t)
+	actEnv.RegisterActivity(rt.AgentLLMActivity)
+	_, err := actEnv.ExecuteActivity(rt.AgentLLMActivity, AgentLLMInput{
+		Messages: []interfaces.Message{{Role: interfaces.MessageRoleUser, Content: "hi"}},
+	})
+	require.Error(t, err)
+	var appErr *temporal.ApplicationError
+	require.ErrorAs(t, err, &appErr)
+	require.True(t, appErr.NonRetryable())
+	require.Equal(t, "LLMSelectAbort", appErr.Type())
+	require.Equal(t, 1, calls)
+
+	restored := mapWorkflowError(errors.New(err.Error()))
+	require.True(t, base.IsLLMSelectAbort(restored))
+	require.True(t, isApplicationWorkflowError(restored))
+}
+
 func TestAgentWorkflow_PerRunPinOnNextActivity(t *testing.T) {
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
@@ -1662,4 +1692,119 @@ func TestAgentWorkflow_PinSurvivesContinueAsNew(t *testing.T) {
 	require.NoError(t, env2.GetWorkflowError())
 	require.True(t, got.LLMSelectionPinned)
 	require.Equal(t, "local", got.LLMClientName)
+}
+
+func TestAgentWorkflowDeterminism_MessageIDsAndCleanupIDs(t *testing.T) {
+	require.Equal(t, llmMessageID("sfx", 2, false), llmMessageID("sfx", 2, false))
+	require.NotEqual(t, llmMessageID("sfx", 2, false), llmMessageID("sfx", 3, false))
+	require.NotEqual(t, llmMessageID("sfx", 2, false), llmMessageID("sfx", 2, true))
+
+	pending := map[string]*pendingApproval{}
+	for i := 0; i < 50; i++ {
+		pending[fmt.Sprintf("tc-%d", i)] = &pendingApproval{ActivityID: fmt.Sprintf("act-%02d", 49-i)}
+	}
+	pending["nil"] = nil
+	pending["empty"] = &pendingApproval{}
+	first := pendingApprovalActivityIDs(pending)
+	require.Len(t, first, 50)
+	require.True(t, sort.StringsAreSorted(first))
+	for i := 0; i < 20; i++ {
+		require.Equal(t, first, pendingApprovalActivityIDs(pending))
+	}
+}
+
+type workflowReplayTrace struct {
+	MessageIDs  []string
+	ApprovalIDs []string
+	CleanupIDs  []string
+}
+
+// runMultiIterationCancelTrace runs two tool iterations, then cancels while three parallel
+// approvals are pending. IDs are returned with the per-run SideEffect suffix stripped.
+func runMultiIterationCancelTrace(t *testing.T) workflowReplayTrace {
+	t.Helper()
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	rt := testRuntimeForWorkflow(t)
+
+	var mu sync.Mutex
+	var trace workflowReplayTrace
+	var suffix string
+	normalize := func(id string) string {
+		return strings.ReplaceAll(id, suffix, "SFX")
+	}
+
+	var llmCalls int
+	env.RegisterWorkflow(rt.AgentWorkflow)
+	env.OnActivity(rt.AgentLLMActivity, mock.Anything, mock.Anything).Return(func(ctx context.Context, in AgentLLMInput) (*AgentLLMResult, error) {
+		llmCalls++
+		if suffix == "" {
+			suffix = strings.TrimPrefix(activity.GetInfo(ctx).ActivityID, "AgentLLMActivity_")
+		}
+		trace.MessageIDs = append(trace.MessageIDs, normalize(in.MessageID))
+		switch llmCalls {
+		case 1, 2:
+			return &AgentLLMResult{ToolCalls: []ToolCallRequest{
+				testWorkflowToolCall(fmt.Sprintf("echo-%d", llmCalls), "echo", types.ToolKindNative, nil),
+			}}, nil
+		default:
+			var calls []ToolCallRequest
+			for _, id := range []string{"c", "a", "b"} {
+				tc := testWorkflowToolCall("approve-"+id, "danger", types.ToolKindNative, nil)
+				tc.NeedsApproval = true
+				calls = append(calls, tc)
+			}
+			return &AgentLLMResult{ToolCalls: calls}, nil
+		}
+	})
+	env.OnActivity(rt.AgentToolAuthorizeActivity, mock.Anything, mock.Anything).Return(AgentToolAuthorizeResult{Allowed: true}, nil)
+	env.OnActivity(rt.AgentToolExecuteActivity, mock.Anything, mock.Anything).Return("ok", nil)
+	env.OnActivity(rt.AgentToolApprovalActivity, mock.Anything, mock.Anything).Return(func(ctx context.Context, in AgentToolApprovalInput) (types.ApprovalStatus, error) {
+		mu.Lock()
+		trace.ApprovalIDs = append(trace.ApprovalIDs, normalize(activity.GetInfo(ctx).ActivityID))
+		started := len(trace.ApprovalIDs)
+		mu.Unlock()
+		if started == 3 {
+			env.CancelWorkflow()
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(10 * time.Second):
+			return types.ApprovalStatusApproved, nil
+		}
+	})
+	env.OnActivity(rt.AgentWorkflowCleanupActivity, mock.Anything, mock.Anything).Return(func(ctx context.Context, in AgentWorkflowCleanupInput) error {
+		for _, id := range in.ApprovalActivityIDs {
+			trace.CleanupIDs = append(trace.CleanupIDs, normalize(id))
+		}
+		return nil
+	})
+
+	env.ExecuteWorkflow(rt.AgentWorkflow, AgentWorkflowInput{UserPrompt: "run"})
+
+	require.True(t, env.IsWorkflowCompleted())
+	require.True(t, temporal.IsCanceledError(env.GetWorkflowError()), "err = %v", env.GetWorkflowError())
+	require.NotEmpty(t, suffix)
+	// Parallel approval activities start in goroutine order, which the workflow does not control.
+	sort.Strings(trace.ApprovalIDs)
+	return trace
+}
+
+// TestAgentWorkflowReplay_MultiIterationToolsAndCancelCleanup covers AUD-008 end to end:
+// LLM MessageIDs and cancel-cleanup payloads must be identical across replays.
+func TestAgentWorkflowReplay_MultiIterationToolsAndCancelCleanup(t *testing.T) {
+	first := runMultiIterationCancelTrace(t)
+
+	require.Equal(t, []string{"SFX-msg-0", "SFX-msg-1", "SFX-msg-2"}, first.MessageIDs)
+	require.Len(t, first.ApprovalIDs, 3)
+	require.Len(t, first.CleanupIDs, 3)
+	require.True(t, sort.StringsAreSorted(first.CleanupIDs), "cleanup IDs = %v", first.CleanupIDs)
+	approvals := append([]string(nil), first.ApprovalIDs...)
+	sort.Strings(approvals)
+	require.Equal(t, approvals, first.CleanupIDs)
+
+	for i := 0; i < 5; i++ {
+		require.Equal(t, first, runMultiIterationCancelTrace(t))
+	}
 }

@@ -3,6 +3,8 @@ package base
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/agenticenv/agent-sdk-go/internal/events"
@@ -11,6 +13,7 @@ import (
 	"github.com/agenticenv/agent-sdk-go/internal/types"
 	"github.com/agenticenv/agent-sdk-go/pkg/guardrail"
 	"github.com/agenticenv/agent-sdk-go/pkg/interfaces"
+	"github.com/agenticenv/agent-sdk-go/pkg/logger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,6 +43,38 @@ func TestEvaluateGuardrails_ModifyFeedsNextAndDenyStops(t *testing.T) {
 	var ge *guardrail.Error
 	require.ErrorAs(t, err, &ge)
 	require.Equal(t, "two", ge.Guardrail)
+}
+
+func TestEvaluateGuardrails_PanicReturnsErrorAndEmits(t *testing.T) {
+	metrics := &recordedMetrics{}
+	logs := &captureLogger{}
+	var next int
+	rt := newTestRuntime(sdkruntime.AgentConfig{
+		Guardrails: []guardrail.Guardrail{
+			guardrail.New("boom", func(context.Context, guardrail.Input) (guardrail.Decision, error) {
+				panic("kaboom")
+			}, guardrail.StageInput),
+			guardrail.New("next", func(context.Context, guardrail.Input) (guardrail.Decision, error) {
+				next++
+				return guardrail.Allow(), nil
+			}, guardrail.StageInput),
+		},
+	})
+	rt.Metrics = metrics
+	_, err := rt.ApplyInputGuardrails(context.Background(), ApplyInputGuardrailsInput{
+		Logger: logs, Text: "secret", AgentName: "agent", RunID: "run-1",
+	})
+	require.Equal(t, 0, next)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, types.ErrGuardrailBlocked)
+	require.Contains(t, err.Error(), `guardrail "boom" panicked: kaboom`)
+	require.Equal(t, 1, metrics.counters[types.MetricGuardrailEvaluated])
+	require.Equal(t, "error", metricAttr(metrics.attrs, types.MetricAttrGuardrailAction))
+	require.Equal(t, "boom", metricAttr(metrics.attrs, types.MetricAttrGuardrail))
+	text := logs.String()
+	require.Contains(t, text, "runtime: guardrail evaluated")
+	require.Contains(t, text, "guardrail.action=error")
+	require.Contains(t, text, "panicked: kaboom")
 }
 
 func TestEvaluateGuardrails_FailClosedIsNotBlocked(t *testing.T) {
@@ -291,6 +326,38 @@ func TestExecuteLLM_DenyCountsAsCompletedCall(t *testing.T) {
 	require.Equal(t, 0, metrics.histograms[types.MetricLLMTokensOutput])
 }
 
+func TestExecuteLLM_OutputGuardrailRetryDoesNotRecallLLM(t *testing.T) {
+	llm := &countingLLMClient{stubLLMClient: stubLLMClient{resp: &interfaces.LLMResponse{Content: "ok"}}}
+	var evals int
+	rt := newTestRuntime(sdkruntime.AgentConfig{
+		LLM: sdkruntime.AgentLLM{Client: llm},
+		Guardrails: []guardrail.Guardrail{
+			guardrail.New("flaky", func(context.Context, guardrail.Input) (guardrail.Decision, error) {
+				evals++
+				if evals == 1 {
+					return guardrail.Decision{}, errors.New("transient")
+				}
+				return guardrail.Allow(), nil
+			}, guardrail.StageOutput),
+		},
+	})
+	result, err := rt.ExecuteLLM(context.Background(), ExecuteLLMInput{Logger: noopLog(), MessageID: "m"})
+	require.NoError(t, err)
+	require.Equal(t, "ok", result.Content)
+	require.Equal(t, 2, evals)
+	require.Equal(t, 1, llm.calls)
+}
+
+type countingLLMClient struct {
+	stubLLMClient
+	calls int
+}
+
+func (c *countingLLMClient) Generate(ctx context.Context, req *interfaces.LLMRequest) (*interfaces.LLMResponse, error) {
+	c.calls++
+	return c.stubLLMClient.Generate(ctx, req)
+}
+
 type countMetrics struct {
 	counters   map[string]int
 	histograms map[string]int
@@ -311,3 +378,53 @@ func (m *countMetrics) RecordHistogram(_ context.Context, name string, _ float64
 }
 
 func (m *countMetrics) Shutdown(context.Context) error { return nil }
+
+type recordedMetrics struct {
+	counters map[string]int
+	attrs    []interfaces.Attribute
+}
+
+func (m *recordedMetrics) IncrementCounter(_ context.Context, name string, attrs ...interfaces.Attribute) {
+	if m.counters == nil {
+		m.counters = map[string]int{}
+	}
+	m.counters[name]++
+	if name == types.MetricGuardrailEvaluated {
+		m.attrs = append(m.attrs, attrs...)
+	}
+}
+
+func (m *recordedMetrics) RecordHistogram(context.Context, string, float64, ...interfaces.Attribute) {
+}
+
+func (m *recordedMetrics) Shutdown(context.Context) error { return nil }
+
+func metricAttr(attrs []interfaces.Attribute, key string) string {
+	for _, a := range attrs {
+		if a.Key == key {
+			return fmt.Sprint(a.Value)
+		}
+	}
+	return ""
+}
+
+type captureLogger struct {
+	b strings.Builder
+}
+
+func (c *captureLogger) Debug(context.Context, string, ...any) {}
+func (c *captureLogger) Warn(context.Context, string, ...any)  {}
+func (c *captureLogger) Error(context.Context, string, ...any) {}
+
+func (c *captureLogger) Info(_ context.Context, msg string, keyvals ...any) {
+	c.b.WriteString(msg)
+	for _, kv := range keyvals {
+		c.b.WriteByte(' ')
+		fmt.Fprint(&c.b, kv)
+	}
+	c.b.WriteByte('\n')
+}
+
+func (c *captureLogger) String() string { return c.b.String() }
+
+var _ logger.Logger = (*captureLogger)(nil)
