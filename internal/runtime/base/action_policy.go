@@ -37,6 +37,26 @@ type ActionRunContext struct {
 	Requester       actionpolicy.Requester
 	Delegation      []actionpolicy.Hop
 	InheritedLabels []string
+	Turns           []actionpolicy.Turn
+}
+
+// ActionTurns returns the last [actionpolicy.MaxTurns] user and assistant messages with text,
+// or nil when no action policy is set.
+func (rt *Runtime) ActionTurns(msgs []interfaces.Message) []actionpolicy.Turn {
+	if !rt.HasActionPolicy() {
+		return nil
+	}
+	var turns []actionpolicy.Turn
+	for _, m := range msgs {
+		if (m.Role != interfaces.MessageRoleUser && m.Role != interfaces.MessageRoleAssistant) || m.Content == "" {
+			continue
+		}
+		turns = append(turns, actionpolicy.Turn{Role: string(m.Role), Content: m.Content})
+	}
+	if len(turns) > actionpolicy.MaxTurns {
+		turns = turns[len(turns)-actionpolicy.MaxTurns:]
+	}
+	return turns
 }
 
 // ActionCall is one model-emitted tool call presented to the gate.
@@ -67,6 +87,9 @@ type ActionVerdict struct {
 	IssuedDefer bool
 	// SkipApproval is set when a human approved a deferral, so tool approval is not asked again.
 	SkipApproval bool
+	// Pending is the earlier calls in the same gate batch, as the policy saw them.
+	// A recheck evaluates against the same batch context.
+	Pending []actionpolicy.PriorAction
 }
 
 // ActionGateInput is one gate step. Now is the loop clock so a retry signs the same bytes.
@@ -97,6 +120,8 @@ type ActionCompletion struct {
 	ResultLabels       []string
 	Error              string
 	Recheck            actionpolicy.Result
+	HookModified       bool
+	HookArgsDigest     string
 	Approval           *actionpolicy.ReceiptApproval
 	Deferral           *actionpolicy.ReceiptDeferral
 	Child              *actionpolicy.ReceiptChild
@@ -168,6 +193,9 @@ func (rt *Runtime) GateActions(ctx context.Context, in ActionGateInput) (ActionG
 			rt.Metrics.IncrementCounter(ctx, types.MetricActionPolicyUnavailable)
 			return ActionGateOutput{}, err
 		}
+		if len(pending) > 0 {
+			verdict.Pending = append([]actionpolicy.PriorAction(nil), pending...)
+		}
 		out.Verdicts = append(out.Verdicts, verdict)
 		pending = append(pending, actionpolicy.PriorAction{
 			Seq:        in.Session.Count + len(pending) + 1,
@@ -185,7 +213,7 @@ func (rt *Runtime) GateActions(ctx context.Context, in ActionGateInput) (ActionG
 }
 
 func (rt *Runtime) gateOne(ctx context.Context, cfg actionpolicy.Config, in ActionGateInput, working *actionpolicy.SessionState, pending []actionpolicy.PriorAction, call ActionCall, deferrals *int) (ActionVerdict, error) {
-	labels := rt.classifyAction(ctx, cfg, call)
+	labels := rt.classifyAction(ctx, cfg, in.RunID, call)
 	decisionArgs := call.Args
 	var (
 		result    = actionpolicy.ResultDeny
@@ -262,20 +290,32 @@ func (rt *Runtime) gateOne(ctx context.Context, cfg actionpolicy.Config, in Acti
 	return verdict, nil
 }
 
-func (rt *Runtime) classifyAction(ctx context.Context, cfg actionpolicy.Config, call ActionCall) []string {
+func (rt *Runtime) classifyAction(ctx context.Context, cfg actionpolicy.Config, runID string, call ActionCall) []string {
 	if cfg.Classifier == nil || call.Unknown {
 		return nil
 	}
 	labels, err := cfg.Classifier.ClassifyAction(ctx, actionpolicy.Action{
-		ID: call.ID, Tool: call.Tool, Kind: call.Kind, Args: call.Args, RunID: "", Iteration: call.Iteration,
+		ID: call.ID, Tool: call.Tool, Kind: call.Kind, Args: call.Args, RunID: runID, Iteration: call.Iteration,
 	})
 	if err != nil {
 		if len(labels) > 0 {
 			return labels
 		}
-		return []string{"restricted"}
+		return unclassifiedLabels(cfg.Classifier)
 	}
 	return labels
+}
+
+// unclassifiedLabels is the classifier's label set for a call it could not classify.
+func unclassifiedLabels(c actionpolicy.Classifier) []string {
+	if u, ok := c.(interface{ UnclassifiedLabels() []string }); ok {
+		labels := u.UnclassifiedLabels()
+		if len(labels) == 0 {
+			return nil
+		}
+		return append([]string(nil), labels...)
+	}
+	return []string{"restricted"}
 }
 
 func (rt *Runtime) evaluatePolicy(ctx context.Context, cfg actionpolicy.Config, in ActionGateInput, session actionpolicy.SessionState, pending []actionpolicy.PriorAction, call ActionCall, labels []string, recheck bool, args map[string]any) (actionpolicy.Decision, error) {
@@ -363,6 +403,7 @@ func (rt *Runtime) RecordActions(ctx context.Context, in ActionRecordInput) (Act
 	state := in.Session
 	window := cfg.ContextWindow
 	var denied, deferred int
+	signedOutcomes := make([]actionpolicy.SignedReceipt, 0, len(in.Completed))
 	for _, done := range in.Completed {
 		verdict, ok := byID[done.ToolCallID]
 		if !ok {
@@ -370,6 +411,7 @@ func (rt *Runtime) RecordActions(ctx context.Context, in ActionRecordInput) (Act
 		}
 		labels := actionpolicy.UnionLabels(verdict.Labels, done.ResultLabels)
 		labels = actionpolicy.UnionLabels(labels, done.ChildLabels)
+		prior := state
 		var err error
 		var entry actionpolicy.LedgerEntry
 		state, entry, err = actionpolicy.AppendEntry(state, actionpolicy.LedgerEntry{
@@ -387,24 +429,24 @@ func (rt *Runtime) RecordActions(ctx context.Context, in ActionRecordInput) (Act
 		if verdict.Result == actionpolicy.ResultDeny {
 			denied++
 		}
-		body := rt.outcomeReceipt(cfg, in, verdict, done, entry)
+		body := rt.outcomeReceipt(cfg, in, prior, verdict, done, entry)
 		signed, err := actionpolicy.Sign(ctx, cfg.Signer, actionpolicy.ReceiptID(in.RunID, verdict.ToolCallID, actionpolicy.ReceiptTypeOutcome), actionpolicy.ReceiptTypeOutcome, body)
 		if err != nil {
 			return ActionRecordOutput{}, fmt.Errorf("%w: %w", types.ErrActionPolicyUnavailable, err)
 		}
-		if err := cfg.Sink.Write(ctx, signed); err != nil {
-			return ActionRecordOutput{}, fmt.Errorf("%w: %w", types.ErrActionPolicyUnavailable, err)
-		}
+		signedOutcomes = append(signedOutcomes, signed)
 	}
 	loaded := in.LoadedHead
 	if cfg.SessionStore != nil && in.Run.ConversationID != "" {
-		if err := cfg.SessionStore.Save(ctx, in.Run.ConversationID, in.LoadedHead, &state); err != nil {
-			if errors.Is(err, actionpolicy.ErrSessionConflict) {
-				return ActionRecordOutput{}, err
-			}
-			return ActionRecordOutput{}, fmt.Errorf("%w: %w", types.ErrActionPolicyUnavailable, err)
+		if err := rt.saveActionSession(ctx, cfg.SessionStore, in.Run.ConversationID, in.LoadedHead, &state); err != nil {
+			return ActionRecordOutput{}, err
 		}
 		loaded = state.Head
+	}
+	for _, signed := range signedOutcomes {
+		if err := cfg.Sink.Write(ctx, signed); err != nil {
+			return ActionRecordOutput{}, fmt.Errorf("%w: %w", types.ErrActionPolicyUnavailable, err)
+		}
 	}
 	summary := SummaryFrom(state, in.RunID)
 	summary.Denied = denied
@@ -412,7 +454,26 @@ func (rt *Runtime) RecordActions(ctx context.Context, in ActionRecordInput) (Act
 	return ActionRecordOutput{Session: state, LoadedHead: loaded, Summary: summary}, nil
 }
 
-func (rt *Runtime) outcomeReceipt(cfg actionpolicy.Config, in ActionRecordInput, verdict ActionVerdict, done ActionCompletion, entry actionpolicy.LedgerEntry) actionpolicy.Receipt {
+// saveActionSession saves state before outcome receipts reach the sink, so a
+// conflicting writer never appends receipts. A conflict where the store already
+// holds state.Head is an earlier attempt of this same record and is not an error.
+func (rt *Runtime) saveActionSession(ctx context.Context, store actionpolicy.SessionStore, id, prevHead string, state *actionpolicy.SessionState) error {
+	err := store.Save(ctx, id, prevHead, state)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, actionpolicy.ErrSessionConflict) {
+		return fmt.Errorf("%w: %w", types.ErrActionPolicyUnavailable, err)
+	}
+	current, loadErr := store.Load(ctx, id)
+	if loadErr == nil && current != nil && current.Head == state.Head && current.Count == state.Count {
+		return nil
+	}
+	return err
+}
+
+// outcomeReceipt binds the session as it stood just before this call's ledger entry.
+func (rt *Runtime) outcomeReceipt(cfg actionpolicy.Config, in ActionRecordInput, prior actionpolicy.SessionState, verdict ActionVerdict, done ActionCompletion, entry actionpolicy.LedgerEntry) actionpolicy.Receipt {
 	decision := actionpolicy.ReceiptDecision{
 		Result: verdict.Result, PolicyID: cfg.Policy.ID(), PolicyVersion: cfg.Policy.Version(), PolicyHash: cfg.Policy.Hash(),
 		Rule: verdict.Rule, Reason: verdict.Reason,
@@ -422,12 +483,12 @@ func (rt *Runtime) outcomeReceipt(cfg actionpolicy.Config, in ActionRecordInput,
 	}
 	return actionpolicy.Receipt{
 		Action: actionpolicy.ReceiptAction{
-			ID: verdict.ToolCallID, Tool: entry.Tool, ArgsDigest: verdict.ArgsDigest, Timestamp: in.Now,
+			ID: verdict.ToolCallID, Tool: entry.Tool, Kind: entry.Kind, ArgsDigest: verdict.ArgsDigest, Timestamp: in.Now,
 		},
 		Context: actionpolicy.ReceiptContext{
-			SessionID: in.Session.ID, ConversationID: in.Run.ConversationID,
-			IntentDigest: actionpolicy.DigestText(in.Run.Intent), PriorActionCount: in.Session.Count,
-			Labels: in.Session.Labels, LedgerHead: in.Session.Head,
+			SessionID: prior.ID, ConversationID: in.Run.ConversationID,
+			IntentDigest: actionpolicy.DigestText(in.Run.Intent), PriorActionCount: prior.Count,
+			Labels: prior.Labels, LedgerHead: prior.Head,
 		},
 		Identity: receiptIdentity(cfg, in.Run, rt.AgentSpec.Name),
 		Decision: decision,
@@ -437,6 +498,7 @@ func (rt *Runtime) outcomeReceipt(cfg actionpolicy.Config, in ActionRecordInput,
 			Status: done.Status, Cause: done.Cause, ExecutedArgsDigest: done.ExecutedArgsDigest,
 			ResultDigest: done.ResultDigest, DeliveredDigest: done.DeliveredDigest,
 			Error: done.Error, RecheckResult: done.Recheck,
+			HookModified: done.HookModified, HookArgsDigest: done.HookArgsDigest,
 		},
 		Child:  done.Child,
 		Ledger: &entry,
@@ -536,18 +598,27 @@ type ActionObservation struct {
 	ExecutedArgsDigest string
 	ResultLabels       []string
 	RecheckResult      actionpolicy.Result
+	HookModified       bool
+	HookArgsDigest     string
 }
 
 // noteRecheck denies execution when a before-hook changed the arguments and the
-// policy does not allow the new arguments. It does not sign another decision.
+// policy does not allow the new arguments, or when the new arguments cannot be
+// digested. It does not sign another decision; the change is recorded as
+// HookModified and HookArgsDigest on the outcome receipt.
 func noteRecheck(ctx context.Context, obs *ActionObservation, tool string, args map[string]any) (string, bool, error) {
 	if obs == nil || obs.Recheck == nil {
 		return "", false, nil
 	}
 	digest, err := actionpolicy.DigestJSON(args)
-	if err != nil || digest == obs.GatedDigest {
+	if err != nil {
+		return denyRecheck(obs, tool, actionpolicy.ResultDeny, "hook arguments could not be encoded"), true, nil
+	}
+	if digest == obs.GatedDigest {
 		return "", false, nil
 	}
+	obs.HookModified = true
+	obs.HookArgsDigest = digest
 	result, reason, err := obs.Recheck(ctx, args)
 	if err != nil {
 		return "", false, err
@@ -555,19 +626,32 @@ func noteRecheck(ctx context.Context, obs *ActionObservation, tool string, args 
 	if result == actionpolicy.ResultAllow {
 		return "", false, nil
 	}
+	return denyRecheck(obs, tool, result, reason), true, nil
+}
+
+func denyRecheck(obs *ActionObservation, tool string, result actionpolicy.Result, reason string) string {
 	msg := ActionToolMessage(actionpolicy.CauseRecheckDenied, reason, "", tool)
 	obs.Status = actionpolicy.OutcomeNotExecuted
 	obs.Cause = actionpolicy.CauseRecheckDenied
 	obs.RecheckResult = result
 	obs.ResultDigest = actionpolicy.DigestText(msg)
-	return msg, true, nil
+	return msg
 }
 
-// RecheckAction evaluates arguments a before-hook changed. It does not sign a receipt.
+// RecheckAction evaluates arguments a before-hook changed. It does not sign a receipt;
+// the outcome receipt carries HookModified and the post-hook args digest.
+// The new arguments are classified again, and pending is the earlier calls in the
+// same gate batch ([ActionVerdict.Pending]).
 // Anything other than ALLOW is returned as-is so the caller can refuse the call.
-func (rt *Runtime) RecheckAction(ctx context.Context, in ActionGateInput, session actionpolicy.SessionState, call ActionCall, args map[string]any) (actionpolicy.Result, string, error) {
+func (rt *Runtime) RecheckAction(ctx context.Context, in ActionGateInput, session actionpolicy.SessionState, pending []actionpolicy.PriorAction, call ActionCall, args map[string]any) (actionpolicy.Result, string, error) {
 	cfg := rt.AgentConfig.ActionPolicy.Resolved()
-	dec, err := rt.evaluatePolicy(ctx, cfg, in, session, nil, call, nil, true, args)
+	mutated := call
+	mutated.Args = args
+	labels := rt.classifyAction(ctx, cfg, in.RunID, mutated)
+	for _, prior := range pending {
+		session.Labels = actionpolicy.UnionLabels(session.Labels, prior.Labels)
+	}
+	dec, err := rt.evaluatePolicy(ctx, cfg, in, session, pending, mutated, labels, true, args)
 	if err != nil {
 		return "", "", err
 	}
@@ -610,7 +694,7 @@ func sessionView(in ActionGateInput, session actionpolicy.SessionState, pending 
 	actions = append(actions, pending...)
 	return actionpolicy.Session{
 		ID: session.ID, ConversationID: in.Run.ConversationID, Intent: in.Run.Intent, Task: in.Run.Task,
-		Actions: actions, ActionCount: session.Count + len(pending), Labels: session.Labels,
+		Turns: in.Run.Turns, Actions: actions, ActionCount: session.Count + len(pending), Labels: session.Labels,
 		Delegation: in.Run.Delegation, LedgerHead: session.Head,
 	}
 }

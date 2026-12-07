@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -420,6 +421,39 @@ func TestRun_ToolCallThenFinalAnswer(t *testing.T) {
 	require.Equal(t, "the answer is 42", result.Content)
 }
 
+func TestStream_GetWithoutDrainingEvents_NoDeadlock(t *testing.T) {
+	const numCalls = 250
+	calls := make([]*interfaces.ToolCall, numCalls)
+	for i := range calls {
+		calls[i] = &interfaces.ToolCall{ToolCallID: fmt.Sprintf("c%d", i), ToolName: "calc"}
+	}
+	client := &seqLLMClient{
+		responses: []*interfaces.LLMResponse{
+			{ToolCalls: calls},
+			{Content: "final"},
+		},
+	}
+	tool := stubTool{name: "calc", result: "42"}
+	rt := newLocalRT(t, client, tool)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handle, err := rt.Stream(context.Background(), runReq("compute", tool))
+		require.NoError(t, err)
+		result, err := handle.Get(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "final", result.Content)
+		rt.Close()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stream -> Get -> Close deadlocked without draining Events()")
+	}
+}
+
 func TestRun_PersistsConversationMessages(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	conv := ifmocks.NewMockConversation(ctrl)
@@ -494,6 +528,101 @@ func TestStream_EmitsRunStartedAndFinished(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, types.StatusCompleted, st)
 }
+
+func TestStream_ConcurrentSubAgents(t *testing.T) {
+	child := newLocalRT(t, fixedContentLLM{content: "child done"})
+	parent := newLocalRT(t, subAgentParentLLM{})
+	spec := &sdkruntime.SubAgentSpec{Name: "child", ToolName: "research", Runtime: child}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			handle, err := parent.Stream(context.Background(), &sdkruntime.RunRequest{
+				UserPrompt:       "go",
+				MaxSubAgentDepth: 2,
+				Tools:            []interfaces.Tool{stubTool{name: "research"}},
+				SubAgents:        []*sdkruntime.SubAgentSpec{spec},
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			ch, err := handle.Events(context.Background(), 0)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			var sawChild bool
+			deadline := time.After(10 * time.Second)
+			for {
+				select {
+				case ev, ok := <-ch:
+					if !ok {
+						if !sawChild {
+							errCh <- errors.New("stream ended without child result")
+						}
+						return
+					}
+					if result, ok := ev.(*events.AgentToolCallResultEvent); ok && result.Content == "child done" {
+						sawChild = true
+					}
+				case <-deadline:
+					errCh <- errors.New("timed out waiting for stream")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+	require.NotSame(t, parent.eventbus, child.eventbus)
+	require.True(t, child.ownsEventBus)
+}
+
+type subAgentParentLLM struct{}
+
+func (subAgentParentLLM) Generate(_ context.Context, req *interfaces.LLMRequest) (*interfaces.LLMResponse, error) {
+	if req != nil {
+		for _, msg := range req.Messages {
+			if msg.Role == interfaces.MessageRoleTool {
+				return &interfaces.LLMResponse{Content: "parent done"}, nil
+			}
+		}
+	}
+	return &interfaces.LLMResponse{ToolCalls: []*interfaces.ToolCall{{
+		ToolCallID: "c1",
+		ToolName:   "research",
+		Args:       map[string]any{"query": "look"},
+	}}}, nil
+}
+
+func (subAgentParentLLM) GenerateStream(context.Context, *interfaces.LLMRequest) (interfaces.LLMStream, error) {
+	return nil, errors.New("stream not implemented")
+}
+
+func (subAgentParentLLM) GetModel() string                    { return "test-model" }
+func (subAgentParentLLM) GetProvider() interfaces.LLMProvider { return interfaces.LLMProviderOpenAI }
+func (subAgentParentLLM) IsStreamSupported() bool             { return false }
+
+type fixedContentLLM struct{ content string }
+
+func (f fixedContentLLM) Generate(context.Context, *interfaces.LLMRequest) (*interfaces.LLMResponse, error) {
+	return &interfaces.LLMResponse{Content: f.content}, nil
+}
+
+func (fixedContentLLM) GenerateStream(context.Context, *interfaces.LLMRequest) (interfaces.LLMStream, error) {
+	return nil, errors.New("stream not implemented")
+}
+
+func (fixedContentLLM) GetModel() string                    { return "test-model" }
+func (fixedContentLLM) GetProvider() interfaces.LLMProvider { return interfaces.LLMProviderOpenAI }
+func (fixedContentLLM) IsStreamSupported() bool             { return false }
 
 func TestStream_EmitsRunError(t *testing.T) {
 	client := &seqLLMClient{
@@ -874,10 +1003,10 @@ func TestShareEventBusWithSubAgents(t *testing.T) {
 		},
 	})
 
-	require.Same(t, parent.eventbus, child.eventbus)
-	require.Same(t, parent.eventbus, grandchild.eventbus)
-	require.False(t, child.ownsEventBus)
-	require.False(t, grandchild.ownsEventBus)
+	require.NotSame(t, parent.eventbus, child.eventbus)
+	require.NotSame(t, parent.eventbus, grandchild.eventbus)
+	require.True(t, child.ownsEventBus)
+	require.True(t, grandchild.ownsEventBus)
 	require.True(t, parent.ownsEventBus)
 }
 

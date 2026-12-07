@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,8 +86,11 @@ type AgentWorkflowInput struct {
 	MaxSubAgentDepth int                                  `json:"max_sub_agent_depth,omitempty"`
 	// LLMClient is a WithNamedLLMClients name for this run. Empty leaves the selector or primary.
 	// Not copied onto a child workflow.
-	LLMClient string              `json:"llm_client,omitempty"`
-	State     *AgentWorkflowState `json:"state,omitempty"`
+	LLMClient string `json:"llm_client,omitempty"`
+	// Action is the requester and delegation context the action policy sees.
+	// Intent and Task default to UserPrompt.
+	Action base.ActionRunContext `json:"action"`
+	State  *AgentWorkflowState   `json:"state,omitempty"`
 }
 
 // AgentWorkflowState is the state of the agent workflow.
@@ -201,6 +205,8 @@ type AgentLLMResult struct {
 	RetryCount    int32                `json:"retry_count,omitempty"` // number of Temporal retries before this successful attempt (Attempt - 1)
 	UsedFallback  bool                 `json:"used_fallback,omitempty"`
 	LLMClientName string               `json:"llm_client_name,omitempty"`
+	// ActionTurns is the bounded conversation history for the action policy. Set only when a policy is configured.
+	ActionTurns []actionpolicy.Turn `json:"action_turns,omitempty"`
 }
 
 // baseLLMResultToActivity converts a [base.LLMResult] (no JSON tags) to an [AgentLLMResult]
@@ -270,6 +276,8 @@ type agentToolCallInput struct {
 	authorizeActivityID string // set once in newAgentToolCallInput
 	approvalActivityID  string // set once in newAgentToolCallInput
 	executeActivityID   string // set once in newAgentToolCallInput
+	deferralActivityID  string // set once in newAgentToolCallInput
+	approvalTimeout     time.Duration
 	policies            agentrt.ExecutionPolicies
 	pendingApprovals    map[string]*pendingApproval // shared with AgentWorkflow; nil when not tracking
 	circuitBreaker      *base.CircuitBreaker
@@ -279,16 +287,18 @@ type agentToolCallInput struct {
 
 // agentToolCallOutput is the output of executeAgentToolCall.
 type agentToolCallOutput struct {
-	msg      interfaces.Message
-	failed   bool // true: hard err or ExecuteTool err
-	llmUsage *interfaces.LLMUsage
+	msg        interfaces.Message
+	failed     bool // true: hard err or ExecuteTool err
+	llmUsage   *interfaces.LLMUsage
+	completion base.ActionCompletion
 }
 
 // agentToolResult is one tool outcome collected for the conversation and telemetry.
 type agentToolResult struct {
-	message  interfaces.Message
-	failed   bool
-	llmUsage *interfaces.LLMUsage
+	message    interfaces.Message
+	failed     bool
+	llmUsage   *interfaces.LLMUsage
+	completion base.ActionCompletion
 }
 
 // AgentToolExecuteInput is the input to AgentToolExecuteActivity.
@@ -500,7 +510,13 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 		}).Get(wfCtx, nil)
 	}
 
-	useStreaming := input.StreamingEnabled && rt.AgentConfig.LLM.Client.IsStreamSupported()
+	// Every selection streams per the client it actually resolves to.
+	useStreaming := func(s base.LLMCallSelection) bool {
+		if !input.StreamingEnabled {
+			return false
+		}
+		return rt.LLMClientStreams(s.Name)
+	}
 
 	// Input guardrails run once, before history is built. ContinueAsNew restores State,
 	// so the activity is not repeated; the modified prompt is already on the carried input.
@@ -517,6 +533,9 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 		}
 		input.UserPrompt = guarded.Text
 	}
+
+	// Memory recall and retriever prefetch run only on the first workflow run, not after ContinueAsNew.
+	freshRun := input.State == nil
 
 	// State restored after ContinueAsNew (iteration, messages, run telemetry).
 	if input.State == nil {
@@ -566,7 +585,7 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 	}
 
 	memoryContext := ""
-	if rt.MemoryConfigured() && rt.RecallEnabled() {
+	if freshRun && rt.MemoryConfigured() && rt.RecallEnabled() {
 		logger.Debug("workflow: memory recall started", "scope", "workflow")
 		var memoryResult AgentMemoryRecallResult
 		if err := workflow.ExecuteActivity(memoryActCtx, rt.AgentMemoryRecallActivity, AgentMemoryRecallInput{
@@ -591,7 +610,7 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 	// sees the retrieved documents in its system prompt, regardless of the number of iterations.
 	retrieverContext := ""
 	retrieverMode := rt.AgentConfig.Retrievers.Mode
-	if (retrieverMode == types.RetrieverModePrefetch || retrieverMode == types.RetrieverModeHybrid) &&
+	if freshRun && (retrieverMode == types.RetrieverModePrefetch || retrieverMode == types.RetrieverModeHybrid) &&
 		len(rt.AgentConfig.Retrievers.Retrievers) > 0 {
 		logger.Debug("workflow: retriever prefetch started", "scope", "workflow", "retrieverMode", string(retrieverMode), "retrieverCount", len(rt.AgentConfig.Retrievers.Retrievers))
 		retrieverInput := AgentRetrieverInput{
@@ -618,7 +637,7 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 	for iter := input.State.Iteration; iter < maxIter; iter++ {
 		circuitNow := workflow.Now(ctx)
 
-		messageID := uuid.New().String()
+		messageID := llmMessageID(activityIDSuffix, iter, false)
 
 		llmInput := AgentLLMInput{
 			AgentName:        agentName,
@@ -635,7 +654,7 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 		}
 		fillLLMSelection(&llmInput, sel, input.SubAgentDepth, llmUsage, false)
 
-		if useStreaming {
+		if useStreaming(sel) {
 			err = workflow.ExecuteActivity(streamActCtx, rt.AgentLLMStreamActivity, llmInput).Get(streamActCtx, &llmResult)
 		} else {
 			err = workflow.ExecuteActivity(llmActCtx, rt.AgentLLMActivity, llmInput).Get(llmActCtx, &llmResult)
@@ -649,12 +668,16 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 		if llmResult.UsedFallback {
 			useFallback = true
 		}
+		if llmResult.ActionTurns != nil {
+			input.Action.Turns = llmResult.ActionTurns
+		}
 
 		telemetry.Run.TotalLLMCalls++
 		telemetry.Run.LLMRetryCount += int64(llmResult.RetryCount)
 		base.NoteLLMClientCall(telemetry, trackClients, llmResult.LLMClientName)
 		llmUsage = base.MergeLLMUsage(llmUsage, llmResult.Usage)
 		sel = sel.After(rt.AgentConfig.LLMSelector, input.LLMClient, llmResult.LLMClientName)
+		model = rt.LLMClientModel(llmResult.LLMClientName)
 		if enforceBudget {
 			if budgetErr := budgetTracker.Add(llmResult.Usage); budgetErr != nil {
 				if stopErr := rt.handleBudgetExceeded(ctx, input, budgetTracker, telemetry, budgetErr.Error(), activityIDSuffix, streamWorkflowID, emitAgentEvent); stopErr != nil {
@@ -707,11 +730,11 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 				logger.Info("workflow: max iterations reached, final LLM round without tools", "scope", "workflow", "iteration", iter)
 				// Fresh messageID so the final SkipTools round does not reuse the tool-calls
 				// round's ID (stream consumers / staleMessageIDs treat START after END as a new attempt).
-				llmInput.MessageID = uuid.New().String()
+				llmInput.MessageID = llmMessageID(activityIDSuffix, iter, true)
 				llmInput.SkipTools = true
 				llmInput.UseFallback = useFallback
 				fillLLMSelection(&llmInput, sel, input.SubAgentDepth, llmUsage, true)
-				if useStreaming {
+				if useStreaming(sel) {
 					err = workflow.ExecuteActivity(streamActCtx, rt.AgentLLMStreamActivity, llmInput).Get(streamActCtx, &llmResult)
 				} else {
 					err = workflow.ExecuteActivity(llmActCtx, rt.AgentLLMActivity, llmInput).Get(llmActCtx, &llmResult)
@@ -724,6 +747,7 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 				}
 				base.NoteLLMClientCall(telemetry, trackClients, llmResult.LLMClientName)
 				llmUsage = base.MergeLLMUsage(llmUsage, llmResult.Usage)
+				model = rt.LLMClientModel(llmResult.LLMClientName)
 				if enforceBudget {
 					if budgetErr := budgetTracker.Add(llmResult.Usage); budgetErr != nil {
 						if stopErr := rt.handleBudgetExceeded(ctx, input, budgetTracker, telemetry, budgetErr.Error(), activityIDSuffix, streamWorkflowID, emitAgentEvent); stopErr != nil {
@@ -756,18 +780,18 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 
 		var toolResults []agentToolResult
 		var actionVerdicts []base.ActionVerdict
-		if rt.HasActionPolicy() {
+		toolExecMode := rt.ToolExecutionMode
+		if toolExecMode == "" {
+			toolExecMode = types.AgentToolExecutionModeParallel
+		}
+		if rt.HasActionPolicy() && toolExecMode == types.AgentToolExecutionModeParallel {
 			var gateErr error
-			actionVerdicts, gateErr = rt.gateActionBatch(ctx, &input, iter, llmResult.ToolCalls, policies, emitAgentEvent)
+			actionVerdicts, gateErr = rt.gateActionBatch(ctx, &input, iter, llmResult.ToolCalls, policies, emitAgentEvent, "")
 			if gateErr != nil {
 				return nil, gateErr
 			}
 		}
 
-		toolExecMode := rt.ToolExecutionMode
-		if toolExecMode == "" {
-			toolExecMode = types.AgentToolExecutionModeParallel
-		}
 		switch toolExecMode {
 		case types.AgentToolExecutionModeParallel:
 			{
@@ -851,9 +875,10 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 							"toolName", tc.ToolName,
 							"toolCallID", tc.ToolCallID)
 						toolResults[i] = agentToolResult{
-							message:  v.msg,
-							failed:   v.failed,
-							llmUsage: v.llmUsage,
+							message:    v.msg,
+							failed:     v.failed,
+							llmUsage:   v.llmUsage,
+							completion: v.completion,
 						}
 					}
 				}
@@ -870,7 +895,15 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 				toolInput.circuitNow = circuitNow
 				toolResults = make([]agentToolResult, len(llmResult.ToolCalls))
 				for i, tc := range llmResult.ToolCalls {
-					toolInput.verdict = actionVerdictAt(actionVerdicts, i)
+					var callVerdicts []base.ActionVerdict
+					if rt.HasActionPolicy() {
+						var gateErr error
+						callVerdicts, gateErr = rt.gateActionBatch(ctx, &input, iter, llmResult.ToolCalls[i:i+1], policies, emitAgentEvent, strconv.Itoa(i))
+						if gateErr != nil {
+							return nil, gateErr
+						}
+					}
+					toolInput.verdict = actionVerdictAt(callVerdicts, 0)
 					tc = applyActionVerdict(tc, toolInput.verdict)
 					logger.Debug("workflow: sequential tool executing",
 						"scope", "workflow",
@@ -895,24 +928,28 @@ func (rt *TemporalRuntime) AgentWorkflow(ctx workflow.Context, input AgentWorkfl
 							},
 							failed: true,
 						}
-						continue
+					} else {
+						logger.Debug("workflow: sequential tool completed",
+							"scope", "workflow",
+							"toolIndex", i,
+							"toolName", tc.ToolName,
+							"toolCallID", tc.ToolCallID)
+						toolResults[i] = agentToolResult{
+							message:    toolOutput.msg,
+							failed:     toolOutput.failed,
+							llmUsage:   toolOutput.llmUsage,
+							completion: toolOutput.completion,
+						}
 					}
-					logger.Debug("workflow: sequential tool completed",
-						"scope", "workflow",
-						"toolIndex", i,
-						"toolName", tc.ToolName,
-						"toolCallID", tc.ToolCallID)
-					toolResults[i] = agentToolResult{
-						message:  toolOutput.msg,
-						failed:   toolOutput.failed,
-						llmUsage: toolOutput.llmUsage,
+					if err := rt.recordActionBatch(ctx, &input, iter, callVerdicts, toolResults[i:i+1], policies, strconv.Itoa(i)); err != nil {
+						return nil, err
 					}
 				}
 			}
 		default:
 			return nil, fmt.Errorf("invalid tool execution mode %q: use %q or %q", toolExecMode, types.AgentToolExecutionModeParallel, types.AgentToolExecutionModeSequential)
 		}
-		if err := rt.recordActionBatch(ctx, &input, iter, actionVerdicts, toolResults, policies); err != nil {
+		if err := rt.recordActionBatch(ctx, &input, iter, actionVerdicts, toolResults, policies, ""); err != nil {
 			return nil, err
 		}
 
@@ -1107,6 +1144,7 @@ func (rt *TemporalRuntime) newAgentToolCallInput(
 	authorizeActivityID := "AgentToolAuthorizeActivity_" + activityScope
 	approvalActivityID := "AgentToolApprovalActivity_" + activityScope
 	executeActivityID := "AgentToolExecuteActivity_" + activityScope
+	deferralActivityID := "AgentActionDeferralActivity_" + activityScope
 	policies := rt.executionPolicies()
 	return agentToolCallInput{
 		wfCtx:            wfCtx,
@@ -1127,6 +1165,8 @@ func (rt *TemporalRuntime) newAgentToolCallInput(
 		authorizeActivityID: authorizeActivityID,
 		approvalActivityID:  approvalActivityID,
 		executeActivityID:   executeActivityID,
+		deferralActivityID:  deferralActivityID,
+		approvalTimeout:     approvalTaskTimeout,
 		policies:            policies,
 	}
 }
@@ -1156,6 +1196,7 @@ func (rt *TemporalRuntime) executeAgentToolCall(input agentToolCallInput, tc Too
 		}
 	}
 
+	var deferralRes *types.ActionResolution
 	if input.verdict != nil && input.verdict.Result == actionpolicy.ResultDeny {
 		cause := input.verdict.Cause
 		if cause == "" {
@@ -1165,9 +1206,39 @@ func (rt *TemporalRuntime) executeAgentToolCall(input agentToolCallInput, tc Too
 		if emitErr := emitToolEndThenResult(tc.ToolCallID, content); emitErr != nil {
 			return nil, emitErr
 		}
-		return &agentToolCallOutput{msg: interfaces.Message{
-			Role: interfaces.MessageRoleTool, Content: content, ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
-		}}, nil
+		return &agentToolCallOutput{
+			msg: interfaces.Message{
+				Role: interfaces.MessageRoleTool, Content: content, ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
+			},
+			completion: base.NotExecutedCompletion(input.verdict.ToolCallID, content, cause),
+		}, nil
+	}
+	if input.verdict != nil && input.verdict.Result == actionpolicy.ResultDefer {
+		resolution, waitErr := rt.waitActionDeferral(input, tc)
+		if waitErr != nil {
+			return nil, waitErr
+		}
+		if resolution.Status == types.ApprovalStatusApproved {
+			deferralRes = &resolution
+			if base.HumanDeferralApproved(resolution) {
+				input.verdict.SkipApproval = true
+			}
+		} else {
+			cause, note := base.DeferralCause(resolution)
+			content := base.ActionToolMessage(cause, input.verdict.Reason, note, tc.ToolName)
+			if cause == actionpolicy.CauseApprovalUnavailable {
+				content = msgToolApprovalUnavailable
+			}
+			if emitErr := emitToolEndThenResult(tc.ToolCallID, content); emitErr != nil {
+				return nil, emitErr
+			}
+			return &agentToolCallOutput{
+				msg: interfaces.Message{
+					Role: interfaces.MessageRoleTool, Content: content, ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
+				},
+				completion: base.DeferralCompletion(input.verdict, content, cause, resolution),
+			}, nil
+		}
 	}
 	if input.verdict != nil && input.verdict.Result == actionpolicy.ResultModify && input.verdict.Args != nil {
 		tc.Args = input.verdict.Args
@@ -1180,14 +1251,18 @@ func (rt *TemporalRuntime) executeAgentToolCall(input agentToolCallInput, tc Too
 		if emitErr := emitToolEndThenResult(tc.ToolCallID, content); emitErr != nil {
 			return nil, emitErr
 		}
-		return &agentToolCallOutput{
+		out := &agentToolCallOutput{
 			msg: interfaces.Message{
 				Role:       interfaces.MessageRoleTool,
 				Content:    content,
 				ToolName:   tc.ToolName,
 				ToolCallID: tc.ToolCallID,
 			},
-		}, nil
+		}
+		if input.verdict != nil {
+			out.completion = base.NotExecutedCompletion(input.verdict.ToolCallID, content, actionpolicy.CauseUnknownTool)
+		}
+		return out, nil
 	}
 
 	if input.circuitBreaker != nil && base.CountsTowardCircuitBreaker(tc.Unknown, tc.ToolKind) &&
@@ -1198,14 +1273,18 @@ func (rt *TemporalRuntime) executeAgentToolCall(input agentToolCallInput, tc Too
 		if emitErr := emitToolEndThenResult(tc.ToolCallID, content); emitErr != nil {
 			return nil, emitErr
 		}
-		return &agentToolCallOutput{
+		out := &agentToolCallOutput{
 			msg: interfaces.Message{
 				Role:       interfaces.MessageRoleTool,
 				Content:    content,
 				ToolName:   tc.ToolName,
 				ToolCallID: tc.ToolCallID,
 			},
-		}, nil
+		}
+		if input.verdict != nil {
+			out.completion = base.NotExecutedCompletion(input.verdict.ToolCallID, content, actionpolicy.CauseCircuitOpen)
+		}
+		return out, nil
 	}
 
 	var authResult AgentToolAuthorizeResult
@@ -1227,18 +1306,28 @@ func (rt *TemporalRuntime) executeAgentToolCall(input agentToolCallInput, tc Too
 		if emitErr := emitToolEndThenResult(tc.ToolCallID, content); emitErr != nil {
 			return nil, emitErr
 		}
-		return &agentToolCallOutput{
+		out := &agentToolCallOutput{
 			msg: interfaces.Message{
 				Role:       interfaces.MessageRoleTool,
 				Content:    content,
 				ToolName:   tc.ToolName,
 				ToolCallID: tc.ToolCallID,
 			},
-		}, nil
+		}
+		if input.verdict != nil {
+			out.completion = base.NotExecutedCompletion(input.verdict.ToolCallID, content, actionpolicy.CauseAuthorizationDenied)
+		}
+		return out, nil
 	}
 
 	approvalStatus := types.ApprovalStatusApproved
-	if tc.NeedsApproval {
+	approvalKind := string(types.ApprovalRequestNameTool)
+	if _, isSubAgent := input.input.SubAgentRoutes[tc.ToolName]; isSubAgent {
+		approvalKind = string(types.ApprovalRequestNameSubAgent)
+	}
+	var approvalPaused bool
+	if tc.NeedsApproval && (input.verdict == nil || !input.verdict.SkipApproval) {
+		approvalPaused = true
 		logger.Info("workflow: tool requires approval", "scope", "workflow", "toolName", tc.ToolName, "argCount", len(tc.Args))
 		var status types.ApprovalStatus
 		approvalInput := AgentToolApprovalInput{
@@ -1285,6 +1374,8 @@ func (rt *TemporalRuntime) executeAgentToolCall(input agentToolCallInput, tc Too
 
 	var content string
 	var llmUsage *interfaces.LLMUsage
+	var completion base.ActionCompletion
+	var observed base.ActionObservation
 	failed := false
 	switch approvalStatus {
 	case types.ApprovalStatusApproved:
@@ -1296,9 +1387,49 @@ func (rt *TemporalRuntime) executeAgentToolCall(input agentToolCallInput, tc Too
 				"childTaskQueue", strings.TrimSpace(route.TaskQueue),
 				"subAgentDepth", input.input.SubAgentDepth)
 			var subErr error
-			content, llmUsage, subErr = rt.delegateToSubAgent(input.wfCtx, input.input, tc, route, input.emitEvent)
+			var childActions *types.ActionSummary
+			content, llmUsage, childActions, subErr = rt.delegateToSubAgent(input.wfCtx, input.input, tc, route, input.emitEvent)
 			if subErr != nil {
-				return nil, subErr
+				id := ""
+				if input.verdict != nil {
+					id = input.verdict.ToolCallID
+				}
+				if done, msg, ok := base.FailedFromDelegation(id, subErr); ok {
+					content = msg
+					completion = done
+				} else {
+					return nil, subErr
+				}
+			} else if input.verdict != nil {
+				completion = base.ChildActionCompletion(input.verdict.ToolCallID, childActions)
+			}
+		} else if input.verdict != nil {
+			logger.Info("workflow: executing tool",
+				"scope", "workflow",
+				"tool", tc.ToolName,
+				"toolCallID", tc.ToolCallID)
+			execInput := AgentActionToolExecuteInput{
+				Tool: AgentToolExecuteInput{
+					ToolName:         tc.ToolName,
+					Args:             tc.Args,
+					ConversationID:   input.input.ConversationID,
+					ToolCallID:       tc.ToolCallID,
+					RunID:            input.input.RunID,
+					Iteration:        input.iteration,
+					AgentFingerprint: input.input.AgentFingerprint,
+					MemoryScope:      input.input.MemoryScope,
+				},
+				Action: rt.actionExecContext(input, tc),
+			}
+			execCtx := workflow.WithActivityOptions(input.wfCtx, execActivityOptions(
+				rt.toolExecutionPolicy(tc.ToolKind, input.policies), input.executeActivityID, true))
+			var out base.ActionToolOutput
+			if errExec := workflow.ExecuteActivity(execCtx, rt.AgentActionToolExecuteActivity, execInput).Get(execCtx, &out); errExec != nil {
+				content = "Tool execution failed: " + errExec.Error()
+				failed = true
+			} else {
+				content = out.Content
+				observed = out.Observation()
 			}
 		} else {
 			logger.Info("workflow: executing tool",
@@ -1328,28 +1459,21 @@ func (rt *TemporalRuntime) executeAgentToolCall(input agentToolCallInput, tc Too
 			}
 		}
 	case types.ApprovalStatusRejected:
-		if input.verdict != nil && input.verdict.Result == actionpolicy.ResultDefer {
-			content = base.ActionToolMessage(actionpolicy.CauseDeferralRejected, input.verdict.Reason, "", tc.ToolName)
-		} else {
-			content = msgToolRejected
-		}
+		content = msgToolRejected
 	case types.ApprovalStatusUnavailable:
-		if input.verdict != nil && input.verdict.Result == actionpolicy.ResultDefer {
-			content = msgToolApprovalUnavailable
-		} else {
-			content = msgToolApprovalUnavailable
-		}
+		content = msgToolApprovalUnavailable
 	case types.ApprovalStatusTimedOut:
-		if input.verdict != nil && input.verdict.Result == actionpolicy.ResultDefer {
-			content = base.ActionToolMessage(actionpolicy.CauseDeferralTimeout, input.verdict.Reason, "", tc.ToolName)
-		} else {
-			content = msgToolApprovalTimedOut
-		}
+		content = msgToolApprovalTimedOut
 	default:
 		return nil, fmt.Errorf("workflow: unexpected approval status %q for tool %q", approvalStatus, tc.ToolName)
 	}
 	if emitErr := emitToolEndThenResult(tc.ToolCallID, content); emitErr != nil {
 		return nil, emitErr
+	}
+	if input.verdict != nil {
+		completion = base.AnnotateOutcome(completion, input.verdict.ToolCallID, content, failed, observed, tc.Args, input.verdict, deferralRes, base.StepUpClose{
+			Paused: approvalPaused, Kind: approvalKind, Status: approvalStatus,
+		})
 	}
 	return &agentToolCallOutput{
 		msg: interfaces.Message{
@@ -1358,8 +1482,9 @@ func (rt *TemporalRuntime) executeAgentToolCall(input agentToolCallInput, tc Too
 			ToolName:   tc.ToolName,
 			ToolCallID: tc.ToolCallID,
 		},
-		failed:   failed,
-		llmUsage: llmUsage,
+		failed:     failed,
+		llmUsage:   llmUsage,
+		completion: completion,
 	}, nil
 }
 
@@ -1419,11 +1544,13 @@ func (rt *TemporalRuntime) AgentLLMStreamActivity(ctx context.Context, input Age
 	agentName := strings.TrimSpace(input.AgentName)
 
 	messages := input.Messages
+	var turns []actionpolicy.Turn
 	if rt.conversationMemoryEnabled(input.ConversationID) {
 		convMessages, err := rt.FetchConversationMessages(ctx, actLog, input.ConversationID)
 		if err != nil {
 			return nil, err
 		}
+		turns = rt.ActionTurns(convMessages)
 		messages = append(convMessages, messages...)
 	}
 
@@ -1471,7 +1598,11 @@ func (rt *TemporalRuntime) AgentLLMStreamActivity(ctx context.Context, input Age
 		Emit:             emit,
 	}
 
-	return rt.runLLMActivity(ctx, input, executeLLMInput, true)
+	out, err := rt.runLLMActivity(ctx, input, executeLLMInput, true)
+	if out != nil {
+		out.ActionTurns = turns
+	}
+	return out, err
 }
 
 // AgentRetrieverActivity runs all configured retrievers in parallel using input.UserPrompt as the query,
@@ -1597,11 +1728,13 @@ func (rt *TemporalRuntime) AgentLLMActivity(ctx context.Context, input AgentLLMI
 	agentName := strings.TrimSpace(input.AgentName)
 
 	messages := input.Messages
+	var turns []actionpolicy.Turn
 	if rt.conversationMemoryEnabled(input.ConversationID) {
 		convMessages, err := rt.FetchConversationMessages(ctx, actLog, input.ConversationID)
 		if err != nil {
 			return nil, err
 		}
+		turns = rt.ActionTurns(convMessages)
 		messages = append(convMessages, messages...)
 	}
 
@@ -1640,7 +1773,11 @@ func (rt *TemporalRuntime) AgentLLMActivity(ctx context.Context, input AgentLLMI
 		Emit:             emit,
 	}
 
-	return rt.runLLMActivity(ctx, input, executeLLMInput, false)
+	out, err := rt.runLLMActivity(ctx, input, executeLLMInput, false)
+	if out != nil {
+		out.ActionTurns = turns
+	}
+	return out, err
 }
 
 // AgentMaxIterationsDecisionInput is the input to AgentMaxIterationsDecisionActivity.
@@ -1703,7 +1840,7 @@ func (rt *TemporalRuntime) runLLMActivity(ctx context.Context, input AgentLLMInp
 		return nil, guardrailActivityError(err)
 	}
 	if base.IsLLMSelectAbort(err) {
-		return nil, err
+		return nil, temporal.NewNonRetryableApplicationError(err.Error(), "LLMSelectAbort", err)
 	}
 	if input.UseFallback || !rt.llmActivityLastAttempt(ctx) {
 		return nil, err
@@ -1726,7 +1863,7 @@ func (rt *TemporalRuntime) runLLMActivity(ctx context.Context, input AgentLLMInp
 		result, err = rt.ExecuteLLM(ctx, executeLLMInput)
 	}
 	if err != nil {
-		return nil, err
+		return nil, guardrailActivityError(err)
 	}
 	return rt.finishLLMActivityResult(ctx, result, true), nil
 }
@@ -1980,16 +2117,18 @@ func (rt *TemporalRuntime) PublishStreamEventActivity(ctx context.Context, in Pu
 	return nil
 }
 
-// delegateToSubAgent runs a child AgentWorkflow for one sub-agent tool call and returns its text content.
-// RootWorkflowID is propagated so the child workflow's events reach the root's WorkflowStream.
-func (rt *TemporalRuntime) delegateToSubAgent(ctx workflow.Context, input AgentWorkflowInput, tc ToolCallRequest, route SubAgentRoute, emitEvent func(events.AgentEvent) error) (string, *interfaces.LLMUsage, error) {
+// delegateToSubAgent runs a child AgentWorkflow for one sub-agent tool call and returns its text content
+// and the child's action summary. RootWorkflowID is propagated so the child workflow's events reach
+// the root's WorkflowStream.
+func (rt *TemporalRuntime) delegateToSubAgent(ctx workflow.Context, input AgentWorkflowInput, tc ToolCallRequest, route SubAgentRoute, emitEvent func(events.AgentEvent) error) (string, *interfaces.LLMUsage, *types.ActionSummary, error) {
 	logger := workflow.GetLogger(ctx)
 	if strings.TrimSpace(route.TaskQueue) == "" {
 		logger.Warn("workflow: sub-agent delegation skipped (empty task queue)",
 			"scope", "workflow",
 			"tool", tc.ToolName,
 			"toolCallID", tc.ToolCallID)
-		return "Sub-agent delegation failed: sub-agent task queue is not configured.", nil, nil
+		msg := "Sub-agent delegation failed: sub-agent task queue is not configured."
+		return msg, nil, nil, &base.DelegationFailure{Message: msg}
 	}
 	maxDepth := input.MaxSubAgentDepth
 	if input.SubAgentDepth >= maxDepth {
@@ -1999,7 +2138,8 @@ func (rt *TemporalRuntime) delegateToSubAgent(ctx workflow.Context, input AgentW
 			"maxDepth", maxDepth,
 			"tool", tc.ToolName,
 			"toolCallID", tc.ToolCallID)
-		return fmt.Sprintf("Sub-agent delegation refused: maximum nesting depth (%d) reached for this agent.", maxDepth), nil, nil
+		msg := fmt.Sprintf("Sub-agent delegation refused: maximum nesting depth (%d) reached for this agent.", maxDepth)
+		return msg, nil, nil, &base.DelegationFailure{Message: msg, Cause: actionpolicy.CauseDepthLimit}
 	}
 
 	query := base.SubAgentQuery(tc.Args)
@@ -2013,7 +2153,7 @@ func (rt *TemporalRuntime) delegateToSubAgent(ctx workflow.Context, input AgentW
 		return uuid.New().String()
 	}).Get(&childSuffix); err != nil {
 		logger.Warn("workflow: sub-agent child run id failed", "scope", "workflow", "error", err)
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	// rootWorkflowIDForChild is the stream owner for the child's events.
@@ -2036,6 +2176,7 @@ func (rt *TemporalRuntime) delegateToSubAgent(ctx workflow.Context, input AgentW
 		SubAgentDepth:    input.SubAgentDepth + 1,
 		SubAgentRoutes:   route.ChildRoutes,
 		MaxSubAgentDepth: input.MaxSubAgentDepth,
+		Action:           rt.childActionContext(input, tc, query),
 	}
 
 	parentID := workflow.GetInfo(ctx).WorkflowExecution.ID
@@ -2068,7 +2209,7 @@ func (rt *TemporalRuntime) delegateToSubAgent(ctx workflow.Context, input AgentW
 	}
 
 	if emitErr := emitEvent(events.NewAgentStepStartedEvent(delegationName)); emitErr != nil {
-		return "", nil, emitErr
+		return "", nil, nil, emitErr
 	}
 
 	var childResult *types.AgentRunResult
@@ -2078,15 +2219,16 @@ func (rt *TemporalRuntime) delegateToSubAgent(ctx workflow.Context, input AgentW
 			"childWorkflowID", childWfID,
 			"tool", tc.ToolName,
 			"error", err)
-		return "Sub-agent workflow failed: " + err.Error(), nil, nil
+		msg := "Sub-agent workflow failed: " + err.Error()
+		return msg, nil, nil, &base.DelegationFailure{Message: msg}
 	}
 
 	if emitErr := emitEvent(events.NewAgentStepFinishedEvent(delegationName)); emitErr != nil {
-		return "", nil, emitErr
+		return "", nil, nil, emitErr
 	}
 
 	if childResult == nil {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
 
 	logger.Debug("workflow: sub-agent child run completed",
@@ -2095,7 +2237,7 @@ func (rt *TemporalRuntime) delegateToSubAgent(ctx workflow.Context, input AgentW
 		"tool", tc.ToolName,
 		"resultContentLen", len(childResult.Content))
 
-	return childResult.Content, childResult.LLMUsage, nil
+	return childResult.Content, childResult.LLMUsage, childResult.Actions, nil
 }
 
 // subAgentChildWorkflowTimeout caps how long the main agent waits on a delegated sub-agent run.
@@ -2164,7 +2306,16 @@ func pendingApprovalActivityIDs(pendingApprovals map[string]*pendingApproval) []
 		}
 		ids = append(ids, p.ActivityID)
 	}
+	sort.Strings(ids)
 	return ids
+}
+
+// llmMessageID returns a replay-deterministic message ID for an LLM round.
+func llmMessageID(activityIDSuffix string, iter int, final bool) string {
+	if final {
+		return fmt.Sprintf("%s-msg-%d-final", activityIDSuffix, iter)
+	}
+	return fmt.Sprintf("%s-msg-%d", activityIDSuffix, iter)
 }
 
 // handleBudgetExceeded is called when a budget limit is breached inside AgentWorkflow.

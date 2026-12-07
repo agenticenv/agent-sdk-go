@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
+	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
 	"github.com/agenticenv/agent-sdk-go/pkg/actionpolicy"
 	restateingress "github.com/restatedev/sdk-go/ingress"
@@ -186,6 +187,8 @@ func mapInvocationError(err error) error {
 		return actionpolicy.RestoreSessionConflict(err)
 	case strings.Contains(msg, types.ErrIdentityUnverified.Error()):
 		return types.RestoreIdentityUnverified(err)
+	case strings.Contains(msg, base.ErrLLMSelectAbort.Error()):
+		return base.RestoreLLMSelectAbort(err)
 	}
 	return err
 }

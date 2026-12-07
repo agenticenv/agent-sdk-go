@@ -11,6 +11,7 @@ import (
 
 	"github.com/agenticenv/agent-sdk-go/internal/events"
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
+	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
 	"go.temporal.io/sdk/converter"
 )
@@ -296,6 +297,12 @@ func approvalToolCallIDOf(ev events.AgentEvent) (string, bool) {
 		return val.ToolCallID, true
 	case events.AgentCustomEventNameSubAgentDelegation:
 		val, err := events.ParseCustomEventDelegation(ce)
+		if err != nil || val.ToolCallID == "" {
+			return "", false
+		}
+		return val.ToolCallID, true
+	case events.AgentCustomEventNameActionDeferred:
+		val, err := base.ParseActionDeferredEvent(ce)
 		if err != nil || val.ToolCallID == "" {
 			return "", false
 		}

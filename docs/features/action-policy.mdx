@@ -76,6 +76,22 @@ A classifier adds labels. `Tools` maps a tool name to labels. A tool with no ent
 
 A `BeforeTool` or `BeforeRetrieve` hook that changes the arguments is checked again. The tool runs only when that second check allows it. The model sees `Action denied by policy on recheck: <reason>` otherwise.
 
+## Intent alignment
+
+`actionpolicy.IntentContains` matches when the session intent, the root user prompt, contains any of the given phrases, ignoring case. Delegated runs keep the parent's intent, so a sub-agent is checked against what the user asked for. An empty intent is treated as missing context and the call is deferred. Combine it with `Tool` to allow a sensitive tool only when the user asked for it:
+
+```go
+actionpolicy.Rule{
+    ID:       "refund-requested",
+    Class:    actionpolicy.ClassContextual,
+    Priority: 10,
+    Match:    actionpolicy.And(actionpolicy.Tool("refund"), actionpolicy.IntentContains("refund", "money back")),
+    Decision: actionpolicy.Allow(),
+}
+```
+
+Phrase matching is a coarse check. Use a custom `Matcher` for anything stricter. `Session.Turns` is the recent conversation history for this run, oldest first and capped at `MaxTurns` (8), excluding the current prompt in `Task`.
+
 ## Receipts
 
 The sink receives one signed decision before the tool runs and one signed outcome after. The run result does not contain those receipts. `AgentRunResult.Actions` is a summary: session id, ledger head, how many actions were recorded, how many were denied, how many were deferred, and the labels on the session.
@@ -86,7 +102,7 @@ head, err := actionpolicy.VerifyLedger(receipts, actionpolicy.StaticKeys(map[str
 }))
 ```
 
-`VerifyLedger` checks the signature, the hash chain, and that every decision has an outcome. `VerifyAction` checks one call's decision and outcome pair.
+`VerifyLedger` checks the signature, the hash chain, and that every decision has an outcome. The receipts must be one complete session ledger: the chain starts at sequence 1 and every receipt names the same session. `VerifyAction` checks one call's decision and outcome pair.
 
 Give the same conversation id on later runs and set `SessionStore` when a later run must continue the same ledger. Without a store, or without a conversation id, the session id is the run id and nothing is loaded or saved.
 

@@ -64,6 +64,8 @@ type BudgetConfig struct {
 
 	// PromptUSDPer1M is the cost per one million prompt (input) tokens in US dollars.
 	// Required when MaxCostUSD is non-zero. Example: 3.0 for $3 per 1M tokens. Must be >= 0.
+	// PromptUSDPer1M and CompletionUSDPer1M are the primary client's rates. They apply to
+	// every call in the run, including calls routed to named or fallback clients.
 	PromptUSDPer1M float64
 
 	// CompletionUSDPer1M is the cost per one million completion (output) tokens in US dollars.

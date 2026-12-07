@@ -5,31 +5,41 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
 	"github.com/agenticenv/agent-sdk-go/pkg/interfaces"
 )
 
-// llmSelectAbort marks a selector failure that must stop the run.
+// ErrLLMSelectAbort marks a selector failure that must stop the run.
 // Error-control fallback does not apply: a routing failure must not send the
-// request to another client.
-type llmSelectAbort struct{ error }
-
-func (e llmSelectAbort) Unwrap() error { return e.error }
+// request to another client. The failure is deterministic, so runtimes must not retry it.
+var ErrLLMSelectAbort = errors.New("llm select aborted")
 
 // IsLLMSelectAbort reports whether err came from model selection
 // (selector error, panic, or an unknown client name).
 func IsLLMSelectAbort(err error) bool {
-	var abort llmSelectAbort
-	return errors.As(err, &abort)
+	return errors.Is(err, ErrLLMSelectAbort)
 }
 
 func abortLLMSelect(err error) error {
 	if err == nil || IsLLMSelectAbort(err) {
 		return err
 	}
-	return llmSelectAbort{err}
+	return fmt.Errorf("%w: %w", ErrLLMSelectAbort, err)
+}
+
+// RestoreLLMSelectAbort re-wraps ErrLLMSelectAbort when err's message contains the
+// sentinel text but the Go error chain was dropped (Temporal, Restate, and durable-go serialization).
+func RestoreLLMSelectAbort(err error) error {
+	if err == nil || IsLLMSelectAbort(err) {
+		return err
+	}
+	if strings.Contains(err.Error(), ErrLLMSelectAbort.Error()) {
+		return fmt.Errorf("%w: %v", ErrLLMSelectAbort, err)
+	}
+	return err
 }
 
 // LLMCallSelection is the client choice carried across LLM calls in one run.
@@ -172,6 +182,25 @@ func (rt *Runtime) namedOrPrimary(name string) (interfaces.LLMClient, error) {
 	return client, nil
 }
 
+// LLMClientModel returns the model of the named client (empty means primary).
+// It falls back to the primary model when the name is unknown.
+func (rt *Runtime) LLMClientModel(name string) string {
+	client, err := rt.namedOrPrimary(name)
+	if err != nil {
+		client = rt.AgentConfig.LLM.Client
+	}
+	return client.GetModel()
+}
+
+// LLMClientStreams reports whether the named client (empty means primary) supports streaming.
+func (rt *Runtime) LLMClientStreams(name string) bool {
+	client, err := rt.namedOrPrimary(name)
+	if err != nil {
+		return false
+	}
+	return client.IsStreamSupported()
+}
+
 func (rt *Runtime) callLLMSelector(ctx context.Context, input ExecuteLLMInput, req *interfaces.LLMRequest) (name string, err error) {
 	cfg := rt.AgentConfig.LLMSelector
 	if cfg == nil || cfg.Select == nil {
@@ -195,6 +224,8 @@ func (rt *Runtime) callLLMSelector(ctx context.Context, input ExecuteLLMInput, r
 	}
 	if req != nil {
 		info.Request = *req
+		info.Request.Messages = append([]interfaces.Message(nil), req.Messages...)
+		info.Request.Tools = append([]interfaces.ToolSpec(nil), req.Tools...)
 	}
 	name, err = cfg.Select(ctx, info)
 	if err != nil {

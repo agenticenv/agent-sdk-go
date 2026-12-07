@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
 	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
+	"github.com/agenticenv/agent-sdk-go/pkg/actionpolicy"
 	"github.com/agenticenv/agent-sdk-go/pkg/interfaces"
 	"github.com/agenticenv/agent-sdk-go/pkg/logger"
 	"github.com/stretchr/testify/require"
@@ -128,6 +130,32 @@ func TestAgentLoop_SelectorErrorDoesNotFallback(t *testing.T) {
 	require.ErrorContains(t, err, "llm select: refuse")
 	require.True(t, base.IsLLMSelectAbort(err))
 	require.Equal(t, 0, cheap.call)
+}
+
+func TestExecuteWithPolicy_TerminalErrorsSkipRetryAndSurviveReplay(t *testing.T) {
+	policy := sdkruntime.ExecutionPolicy{MaxAttempts: 3}
+	for _, sentinel := range []error{base.ErrLLMSelectAbort, types.ErrActionPolicyUnavailable, actionpolicy.ErrSessionConflict} {
+		attempts := 0
+		_, err := executeWithPolicy(context.Background(), policy, func(context.Context) (int, error) {
+			attempts++
+			return 0, fmt.Errorf("step: %w", sentinel)
+		})
+		require.ErrorIs(t, err, sentinel)
+		require.Equal(t, 1, attempts, "sentinel %v must not be retried", sentinel)
+
+		h := newRunHandle("run", nil, nil)
+		h.markDone(nil, errors.New(err.Error()))
+		require.ErrorIs(t, h.err, sentinel)
+		require.Equal(t, types.StatusFailed, h.status)
+	}
+
+	attempts := 0
+	_, err := executeWithPolicy(context.Background(), policy, func(context.Context) (int, error) {
+		attempts++
+		return 0, errors.New("transient")
+	})
+	require.Error(t, err)
+	require.Equal(t, 3, attempts)
 }
 
 func TestAgentLoop_PerRunOptionSkipsSelector(t *testing.T) {

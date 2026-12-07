@@ -401,6 +401,7 @@ func (rt *Runtime) ExecuteLLMStream(ctx context.Context, input ExecuteLLMInput) 
 		reasoningMsgOpen = true
 	}
 
+	// Only text is held for output guardrails; reasoning deltas stream before they run.
 	holdText := rt.HasGuardrails(guardrail.StageOutput)
 	for stream.Next() {
 		chunk := stream.Current()
@@ -652,7 +653,11 @@ func (rt *Runtime) executeSaveMemoryTool(ctx context.Context, input ExecuteToolI
 	toolLatency := float64(time.Since(toolStart).Milliseconds())
 	rt.Metrics.RecordHistogram(ctx, types.MetricToolLatencyMs, toolLatency, toolAttr)
 	rt.Metrics.IncrementCounter(ctx, types.MetricToolCallCompleted, toolAttr)
-	return "memory saved", nil
+	const content = "memory saved"
+	noteActionResult(ctx, rt, input.Action, actionpolicy.Action{
+		ID: input.ToolCallID, Tool: types.SaveMemoryToolName, Kind: string(types.ToolKindMemory), Args: args,
+	}, content, content, args)
+	return content, nil
 }
 
 // AuthorizeTool checks programmatic authorization for a tool before approval/execution.
@@ -701,6 +706,8 @@ func (rt *Runtime) AuthorizeTool(ctx context.Context, log logger.Logger, tools [
 // ExecuteRetrievers runs all configured retrievers in parallel for the given query and
 // returns a combined document context string for injection into the LLM system prompt.
 // Partial failures are logged and skipped; all retrievers failing returns an error.
+// Prefetch retrieval is not an LLM-chosen action and is outside action policy gating:
+// no decision or outcome receipt is signed for it.
 func (rt *Runtime) ExecuteRetrievers(ctx context.Context, input ExecuteRetrieversInput) (*RetrieverResult, error) {
 	log := input.Logger
 	query := input.Query
@@ -853,6 +860,7 @@ func FormatMemoryEntries(entries []interfaces.MemoryEntry) string {
 }
 
 // ExecuteMemoryRecall loads scoped memories for query and returns formatted prompt context.
+// Run-start recall is outside action policy gating; no receipt is signed for it.
 func (rt *Runtime) ExecuteMemoryRecall(ctx context.Context, input ExecuteMemoryRecallInput) (*MemoryResult, error) {
 	cfg := rt.AgentConfig.Memory.Config
 	if cfg == nil || cfg.Memory == nil {
@@ -951,6 +959,8 @@ func (rt *Runtime) ExecuteMemoryRecall(ctx context.Context, input ExecuteMemoryR
 }
 
 // ExecuteMemoryStore extracts long-term memories from the run and persists them in scope.
+// Run-end memory writes are outside action policy gating; no receipt is signed for
+// them. Only the save_memory tool, as an LLM-chosen action, goes through the gate.
 func (rt *Runtime) ExecuteMemoryStore(ctx context.Context, input ExecuteMemoryStoreInput) error {
 	if !rt.RunEndMemoryStoreEnabled() {
 		return nil

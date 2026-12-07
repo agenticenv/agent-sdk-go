@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/agenticenv/agent-sdk-go/internal/eventbus"
 	"github.com/agenticenv/agent-sdk-go/internal/events"
 	"github.com/agenticenv/agent-sdk-go/internal/hooks"
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
@@ -28,6 +29,7 @@ const (
 	msgToolRejected            = "Tool execution was rejected by the user."
 	msgToolApprovalUnavailable = "Tool approval could not be completed because no approval handler is configured; continuing without running the tool."
 	msgToolUnauthorized        = "Tool execution was denied by authorization policy."
+	msgToolApprovalTimedOut    = "Tool approval timed out; continuing without running the tool."
 )
 
 // AgentLoopInput holds per-run execution inputs for one local agent run.
@@ -100,6 +102,11 @@ type AgentLoopInput struct {
 	// agent's selector, or the primary client when no selector is set. Not copied to sub-agents.
 	LLMClient string
 
+	// eventBus is the bus for this run. Nil uses the runtime's own bus.
+	// A parent sets its bus so nested sub-agents publish on the parent stream
+	// without mutating the shared sub-agent runtime.
+	eventBus eventbus.EventBus
+
 	// Action is the caller and delegation context. Empty when the agent has no action policy.
 	Action base.ActionRunContext
 	// actionLedger is set by executeAgentLoop when a policy is configured.
@@ -147,7 +154,21 @@ type toolResult struct {
 // publishEventToChannel marshals ev and publishes it on channelName via the runtime eventbus.
 // A nil eventbus, empty channel, or nil event is a no-op.
 func (rt *LocalRuntime) publishEventToChannel(ctx context.Context, channelName string, ev events.AgentEvent) {
-	if ev == nil || strings.TrimSpace(channelName) == "" || rt.eventbus == nil {
+	rt.publishOnBus(ctx, rt.eventbus, channelName, ev)
+}
+
+// publishInputEvent publishes ev on this run's bus. A parent bus passed on input
+// is used as-is so a shared sub-agent runtime is not retargeted.
+func (rt *LocalRuntime) publishInputEvent(ctx context.Context, input AgentLoopInput, ev events.AgentEvent) {
+	bus := input.eventBus
+	if bus == nil {
+		bus = rt.eventbus
+	}
+	rt.publishOnBus(ctx, bus, input.ChannelName, ev)
+}
+
+func (rt *LocalRuntime) publishOnBus(ctx context.Context, bus eventbus.EventBus, channelName string, ev events.AgentEvent) {
+	if ev == nil || strings.TrimSpace(channelName) == "" || bus == nil {
 		return
 	}
 	data, err := json.Marshal(ev)
@@ -157,7 +178,7 @@ func (rt *LocalRuntime) publishEventToChannel(ctx context.Context, channelName s
 			slog.Any("error", err))
 		return
 	}
-	if err := rt.eventbus.Publish(ctx, channelName, data); err != nil {
+	if err := bus.Publish(ctx, channelName, data); err != nil {
 		rt.logger.Warn(ctx, "local: failed to publish agent event",
 			slog.String("scope", "loop"),
 			slog.String("channel", channelName),
@@ -168,8 +189,11 @@ func (rt *LocalRuntime) publishEventToChannel(ctx context.Context, channelName s
 // executeAgentLoop executes the full agent loop in-process using base.Runtime core methods.
 // It mirrors the orchestration logic of AgentWorkflow but calls base methods directly
 // instead of dispatching to Temporal activities.
-// Events are published to rt.eventbus on input.ChannelName; callers subscribe to that channel.
+// Events are published on input.eventBus (the runtime bus when that is unset) to input.ChannelName.
 func (rt *LocalRuntime) executeAgentLoop(ctx context.Context, input AgentLoopInput) (*AgentLoopResult, error) {
+	if input.eventBus == nil {
+		input.eventBus = rt.eventbus
+	}
 	log := rt.logger
 	telemetry := base.NewAgentTelemetry(time.Now())
 	agentName := rt.AgentSpec.Name
@@ -183,6 +207,22 @@ func (rt *LocalRuntime) executeAgentLoop(ctx context.Context, input AgentLoopInp
 
 	tools := input.Tools
 	policies := rt.executionPolicies()
+	if rt.HasGuardrails(guardrail.StageInput) {
+		text, err := runStep(ctx, input.stepRunner, input.stepPrefix+"guardrail-input", func(stepCtx context.Context) (string, error) {
+			return executeWithPolicy(stepCtx, policies.Guardrail, func(attemptCtx context.Context) (string, error) {
+				return rt.ApplyInputGuardrails(attemptCtx, base.ApplyInputGuardrailsInput{
+					Logger:    log,
+					AgentName: agentName,
+					RunID:     input.RunID,
+					Text:      input.UserPrompt,
+				})
+			})
+		})
+		if err != nil {
+			return nil, err
+		}
+		input.UserPrompt = text
+	}
 	if err := rt.loadActionLedger(ctx, &input); err != nil {
 		return nil, err
 	}
@@ -227,24 +267,7 @@ func (rt *LocalRuntime) executeAgentLoop(ctx context.Context, input AgentLoopInp
 		if !allowed {
 			return
 		}
-		rt.publishEventToChannel(ctx, input.ChannelName, ev)
-	}
-
-	if rt.HasGuardrails(guardrail.StageInput) {
-		text, err := runStep(ctx, input.stepRunner, input.stepPrefix+"guardrail-input", func(stepCtx context.Context) (string, error) {
-			return executeWithPolicy(stepCtx, policies.Guardrail, func(attemptCtx context.Context) (string, error) {
-				return rt.ApplyInputGuardrails(attemptCtx, base.ApplyInputGuardrailsInput{
-					Logger:    log,
-					AgentName: agentName,
-					RunID:     input.RunID,
-					Text:      input.UserPrompt,
-				})
-			})
-		})
-		if err != nil {
-			return nil, err
-		}
-		input.UserPrompt = text
+		rt.publishInputEvent(ctx, input, ev)
 	}
 
 	// Build initial message list from user prompt.
@@ -255,13 +278,16 @@ func (rt *LocalRuntime) executeAgentLoop(ctx context.Context, input AgentLoopInp
 	// Prepend conversation history when conversation memory is configured for this run.
 	persistedMessageCount := 0
 	if rt.conversationMemoryEnabled(input) {
-		convMsgs, err := rt.FetchConversationMessages(ctx, log, input.ConversationID)
+		convMsgs, err := runStep(ctx, input.stepRunner, input.stepPrefix+"conversation-fetch", func(stepCtx context.Context) ([]interfaces.Message, error) {
+			return rt.FetchConversationMessages(stepCtx, log, input.ConversationID)
+		})
 		if err != nil {
 			log.Warn(ctx, "local: failed to load conversation history, continuing without it",
 				slog.String("scope", "loop"),
 				slog.String("conversationID", input.ConversationID),
 				slog.Any("error", err))
 		} else {
+			input.Action.Turns = rt.ActionTurns(convMsgs)
 			messages = append(convMsgs, messages...)
 			persistedMessageCount = len(convMsgs)
 		}
@@ -271,13 +297,15 @@ func (rt *LocalRuntime) executeAgentLoop(ctx context.Context, input AgentLoopInp
 	memoryContext := ""
 	if rt.MemoryConfigured() && rt.RecallEnabled() {
 		log.Debug(ctx, "local: memory recall started", slog.String("scope", "loop"))
-		res, err := executeWithPolicy(ctx, policies.Memory, func(attemptCtx context.Context) (*base.MemoryResult, error) {
-			return rt.ExecuteMemoryRecall(attemptCtx, base.ExecuteMemoryRecallInput{
-				Logger:    log,
-				RunID:     input.RunID,
-				Iteration: 0,
-				Scope:     input.MemoryScope,
-				Query:     input.UserPrompt,
+		res, err := runStep(ctx, input.stepRunner, input.stepPrefix+"memory-recall", func(stepCtx context.Context) (*base.MemoryResult, error) {
+			return executeWithPolicy(stepCtx, policies.Memory, func(attemptCtx context.Context) (*base.MemoryResult, error) {
+				return rt.ExecuteMemoryRecall(attemptCtx, base.ExecuteMemoryRecallInput{
+					Logger:    log,
+					RunID:     input.RunID,
+					Iteration: 0,
+					Scope:     input.MemoryScope,
+					Query:     input.UserPrompt,
+				})
 			})
 		})
 		if err != nil {
@@ -300,12 +328,14 @@ func (rt *LocalRuntime) executeAgentLoop(ctx context.Context, input AgentLoopInp
 			slog.String("scope", "loop"),
 			slog.String("mode", string(retrieverMode)),
 			slog.Int("retrieverCount", len(rt.AgentConfig.Retrievers.Retrievers)))
-		res, err := executeWithPolicy(ctx, policies.Retriever, func(attemptCtx context.Context) (*base.RetrieverResult, error) {
-			return rt.ExecuteRetrievers(attemptCtx, base.ExecuteRetrieversInput{
-				Logger:    log,
-				RunID:     input.RunID,
-				Iteration: 0,
-				Query:     input.UserPrompt,
+		res, err := runStep(ctx, input.stepRunner, input.stepPrefix+"retriever-prefetch", func(stepCtx context.Context) (*base.RetrieverResult, error) {
+			return executeWithPolicy(stepCtx, policies.Retriever, func(attemptCtx context.Context) (*base.RetrieverResult, error) {
+				return rt.ExecuteRetrievers(attemptCtx, base.ExecuteRetrieversInput{
+					Logger:    log,
+					RunID:     input.RunID,
+					Iteration: 0,
+					Query:     input.UserPrompt,
+				})
 			})
 		})
 		if err != nil {
@@ -704,6 +734,7 @@ func (rt *LocalRuntime) executeSingleTool(
 		}
 	}
 
+	var deferralRes *types.ActionResolution
 	if verdict != nil && verdict.Result == actionpolicy.ResultDeny {
 		if verdict.Cause == actionpolicy.CauseUnknownTool && !tc.Unknown {
 			rt.NoteUnknownTool(ctx, log, tc.ToolName)
@@ -722,18 +753,19 @@ func (rt *LocalRuntime) executeSingleTool(
 			return toolResult{failed: true}, waitErr
 		}
 		if resolution.Status == types.ApprovalStatusApproved {
+			deferralRes = &resolution
 			if base.HumanDeferralApproved(resolution) {
 				verdict.SkipApproval = true
 			}
 		} else {
-			cause, note := deferralCause(resolution)
+			cause, note := base.DeferralCause(resolution)
 			content := base.ActionToolMessage(cause, verdict.Reason, note, tc.ToolName)
 			if cause == actionpolicy.CauseApprovalUnavailable {
 				content = msgToolApprovalUnavailable
 			}
 			emitToolEndThenResult(tc.ToolCallID, content)
 			done := policyDeniedResult(verdict, tc, content, cause)
-			done.completion.Deferral = &actionpolicy.ReceiptDeferral{Reason: verdict.Reason, Method: resolution.Method}
+			done.completion = base.DeferralCompletion(verdict, content, cause, resolution)
 			return done, nil
 		}
 	}
@@ -747,15 +779,7 @@ func (rt *LocalRuntime) executeSingleTool(
 		}
 		content := base.UnknownToolMessage(tc.ToolName)
 		emitToolEndThenResult(tc.ToolCallID, content)
-		return toolResult{
-			message: interfaces.Message{
-				Role:       interfaces.MessageRoleTool,
-				Content:    content,
-				ToolName:   tc.ToolName,
-				ToolCallID: tc.ToolCallID,
-			},
-			failed: false,
-		}, nil
+		return skippedToolResult(verdict, tc, content, actionpolicy.CauseUnknownTool), nil
 	}
 
 	if input.circuitBreaker != nil && base.CountsTowardCircuitBreaker(tc.Unknown, tc.ToolKind) &&
@@ -763,15 +787,7 @@ func (rt *LocalRuntime) executeSingleTool(
 		rt.NoteCircuitSkip(ctx, log, tc.ToolName)
 		content := base.CircuitBreakerSkippedMessage(tc.ToolName)
 		emitToolEndThenResult(tc.ToolCallID, content)
-		return toolResult{
-			message: interfaces.Message{
-				Role:       interfaces.MessageRoleTool,
-				Content:    content,
-				ToolName:   tc.ToolName,
-				ToolCallID: tc.ToolCallID,
-			},
-			failed: false,
-		}, nil
+		return skippedToolResult(verdict, tc, content, actionpolicy.CauseCircuitOpen), nil
 	}
 
 	// Authorization check.
@@ -794,15 +810,7 @@ func (rt *LocalRuntime) executeSingleTool(
 			slog.String("toolName", tc.ToolName),
 			slog.String("reason", authResult.Reason))
 		emitToolEndThenResult(tc.ToolCallID, content)
-		return toolResult{
-			message: interfaces.Message{
-				Role:       interfaces.MessageRoleTool,
-				Content:    content,
-				ToolName:   tc.ToolName,
-				ToolCallID: tc.ToolCallID,
-			},
-			failed: false,
-		}, nil
+		return skippedToolResult(verdict, tc, content, actionpolicy.CauseAuthorizationDenied), nil
 	}
 
 	// Determine whether this tool call is a sub-agent delegation.
@@ -811,11 +819,17 @@ func (rt *LocalRuntime) executeSingleTool(
 	// Approval gate when the policy stepped up or the tool asks for approval.
 	// A deferral a person approved is not asked again.
 	approvalStatus := types.ApprovalStatusApproved
+	approvalKind := string(types.ApprovalRequestNameTool)
+	if isSubAgent {
+		approvalKind = string(types.ApprovalRequestNameSubAgent)
+	}
+	var approvalPaused bool
 	needsPause := tc.NeedsApproval || (verdict != nil && verdict.Result == actionpolicy.ResultStepUp)
 	if verdict != nil && verdict.SkipApproval {
 		needsPause = false
 	}
 	if needsPause {
+		approvalPaused = true
 		// No channel (non-streaming Execute) and no handler: skip approval.
 		if input.ChannelName == "" && input.ApprovalHandler == nil {
 			approvalStatus = types.ApprovalStatusUnavailable
@@ -893,7 +907,13 @@ func (rt *LocalRuntime) executeSingleTool(
 			rt.pendingApprovals.Store(token, resultCh)
 			defer rt.pendingApprovals.Delete(token)
 
-			respond := func(status types.ApprovalStatus) error { resultCh <- status; return nil }
+			respond := func(status types.ApprovalStatus) error {
+				select {
+				case resultCh <- status:
+				default:
+				}
+				return nil
+			}
 
 			if isSubAgent {
 				approvalReq := &types.ApprovalRequest{
@@ -957,10 +977,7 @@ func (rt *LocalRuntime) executeSingleTool(
 					failed:  true,
 				}, ctx.Err()
 			case <-approvalTimer.C:
-				return toolResult{
-					message: interfaces.Message{},
-					failed:  true,
-				}, fmt.Errorf("tool approval timed out after %v", approvalTimeout)
+				approvalStatus = types.ApprovalStatusTimedOut
 			}
 		}
 	}
@@ -984,12 +1001,8 @@ func (rt *LocalRuntime) executeSingleTool(
 					slog.String("toolName", tc.ToolName))
 				content = fmt.Sprintf("Sub-agent delegation refused: maximum nesting depth (%d) reached.", input.MaxSubAgentDepth)
 				if verdict != nil {
-					childCompletion = base.ActionCompletion{
-						ToolCallID:   verdict.ToolCallID,
-						Status:       actionpolicy.OutcomeNotExecuted,
-						Cause:        actionpolicy.CauseDepthLimit,
-						ResultDigest: actionpolicy.DigestText(content),
-					}
+					childCompletion = base.FailedCompletion(verdict.ToolCallID, content, content)
+					childCompletion.Cause = actionpolicy.CauseDepthLimit
 				}
 			} else if subAgentRoute.runtime != nil {
 				query := base.SubAgentQuery(tc.Args)
@@ -1022,16 +1035,18 @@ func (rt *LocalRuntime) executeSingleTool(
 						// A sub-agent has no durable.Task of its own — its LLM/tool calls
 						// become steps on the same parent run, sharing stepRunner but
 						// namespaced under a prefix unique to this delegation call site
-						// (iteration+idx) so they cannot collide with the parent's own
-						// steps or a sibling delegation's.
+						// and retry attempt so they cannot collide with the parent's own
+						// steps, a sibling delegation's, or an earlier attempt's.
 						stepRunner:        input.stepRunner,
-						stepPrefix:        fmt.Sprintf("%ssubagent-%d-%d/", input.stepPrefix, iteration, idx),
+						stepPrefix:        fmt.Sprintf("%ssubagent-%d-%d-a%d/", input.stepPrefix, iteration, idx, policyAttempt(attemptCtx)),
 						budgetApprovalSeq: input.budgetApprovalSeq,
 						circuitBreaker:    input.circuitBreaker,
+						eventBus:          input.eventBus,
 					})
 				})
 				emit(events.NewAgentStepFinishedEvent(delegationName))
 				if execErr != nil {
+					errText := execErr.Error()
 					if errors.Is(execErr, types.ErrBudgetExceeded) {
 						// Nested child stopped after shared budget Add; parent enforces after tools.
 						if subResult != nil && strings.TrimSpace(subResult.Content) != "" {
@@ -1039,23 +1054,29 @@ func (rt *LocalRuntime) executeSingleTool(
 						} else {
 							content = "Sub-agent stopped: per-run budget exceeded."
 						}
+						errText = content
 					} else {
-						content = "Sub-agent execution failed: " + execErr.Error()
+						content = "Sub-agent execution failed: " + errText
+					}
+					if verdict != nil {
+						childCompletion = base.FailedCompletion(verdict.ToolCallID, content, errText)
+						if subResult != nil {
+							child := base.ChildActionCompletion(verdict.ToolCallID, subResult.Actions)
+							childCompletion.Child = child.Child
+							childCompletion.ChildLabels = child.ChildLabels
+						}
 					}
 				} else {
 					content = subResult.Content
-				}
-				if verdict != nil && subResult != nil && subResult.Actions != nil {
-					childCompletion = base.ActionCompletion{
-						ToolCallID:  verdict.ToolCallID,
-						ChildLabels: append([]string(nil), subResult.Actions.Labels...),
-						Child: &actionpolicy.ReceiptChild{
-							ID: subResult.Actions.SessionID, Head: subResult.Actions.LedgerHead, Count: subResult.Actions.Count,
-						},
+					if verdict != nil {
+						childCompletion = base.ChildActionCompletion(verdict.ToolCallID, subResult.Actions)
 					}
 				}
 			} else {
 				content = "Sub-agent delegation not available for this runtime."
+				if verdict != nil {
+					childCompletion = base.FailedCompletion(verdict.ToolCallID, content, content)
+				}
 			}
 		} else {
 			log.Info(ctx, "local: executing tool",
@@ -1065,22 +1086,17 @@ func (rt *LocalRuntime) executeSingleTool(
 			toolPolicy := rt.toolExecutionPolicy(tc.ToolKind, policies)
 			toolStepID := fmt.Sprintf("%stool-exec-%d-%d", input.stepPrefix, iteration, idx)
 			if verdict != nil {
-				out, execErr := runStep(ctx, input.stepRunner, toolStepID, func(stepCtx context.Context) (actionToolOutput, error) {
-					return executeWithPolicy(stepCtx, toolPolicy, func(attemptCtx context.Context) (actionToolOutput, error) {
+				out, execErr := runStep(ctx, input.stepRunner, toolStepID, func(stepCtx context.Context) (base.ActionToolOutput, error) {
+					return executeWithPolicy(stepCtx, toolPolicy, func(attemptCtx context.Context) (base.ActionToolOutput, error) {
 						obs := rt.actionObservation(input, tc, iteration, verdict)
 						text, err := rt.ExecuteTool(attemptCtx, base.ExecuteToolInput{
 							Logger: log, Tools: tools, ToolName: tc.ToolName, Args: tc.Args,
 							ToolCallID: tc.ToolCallID, RunID: input.RunID, Iteration: iteration, Action: obs,
 						}, input.MemoryScope)
 						if err != nil {
-							return actionToolOutput{}, err
+							return base.ActionToolOutput{}, err
 						}
-						return actionToolOutput{
-							Content: text, Status: obs.Status, Cause: obs.Cause,
-							ResultDigest: obs.ResultDigest, DeliveredDigest: obs.DeliveredDigest,
-							ExecutedArgsDigest: obs.ExecutedArgsDigest, ResultLabels: obs.ResultLabels,
-							Recheck: obs.RecheckResult,
-						}, nil
+						return base.NewActionToolOutput(text, obs), nil
 					})
 				})
 				if execErr != nil {
@@ -1088,11 +1104,7 @@ func (rt *LocalRuntime) executeSingleTool(
 					failed = true
 				} else {
 					content = out.Content
-					observed = base.ActionObservation{
-						Status: out.Status, Cause: out.Cause, ResultDigest: out.ResultDigest,
-						DeliveredDigest: out.DeliveredDigest, ExecutedArgsDigest: out.ExecutedArgsDigest,
-						ResultLabels: out.ResultLabels, RecheckResult: out.Recheck,
-					}
+					observed = out.Observation()
 				}
 			} else {
 				result, execErr := runStep(ctx, input.stepRunner, toolStepID, func(stepCtx context.Context) (string, error) {
@@ -1120,6 +1132,8 @@ func (rt *LocalRuntime) executeSingleTool(
 		content = msgToolRejected
 	case types.ApprovalStatusUnavailable:
 		content = msgToolApprovalUnavailable
+	case types.ApprovalStatusTimedOut:
+		content = msgToolApprovalTimedOut
 	default:
 		return toolResult{
 			message: interfaces.Message{},
@@ -1138,31 +1152,10 @@ func (rt *LocalRuntime) executeSingleTool(
 		failed:     failed,
 		completion: childCompletion,
 	}
-	if verdict != nil && done.completion.Status == "" {
-		status := actionpolicy.OutcomeExecuted
-		if failed {
-			status = actionpolicy.OutcomeFailed
-		}
-		if observed.Status != "" {
-			status = observed.Status
-		}
-		done.completion.ToolCallID = verdict.ToolCallID
-		done.completion.Status = status
-		done.completion.Cause = observed.Cause
-		done.completion.Recheck = observed.RecheckResult
-		done.completion.ResultLabels = observed.ResultLabels
-		done.completion.DeliveredDigest = observed.DeliveredDigest
-		done.completion.ExecutedArgsDigest = observed.ExecutedArgsDigest
-		if observed.ResultDigest != "" {
-			done.completion.ResultDigest = observed.ResultDigest
-		} else {
-			done.completion.ResultDigest = actionpolicy.DigestText(content)
-		}
-		if done.completion.ExecutedArgsDigest == "" {
-			if digest, digestErr := actionpolicy.DigestJSON(tc.Args); digestErr == nil {
-				done.completion.ExecutedArgsDigest = digest
-			}
-		}
+	if verdict != nil {
+		done.completion = base.AnnotateOutcome(done.completion, verdict.ToolCallID, content, failed, observed, tc.Args, verdict, deferralRes, base.StepUpClose{
+			Paused: approvalPaused, Kind: approvalKind, Status: approvalStatus,
+		})
 	}
 	return done, nil
 }
@@ -1221,6 +1214,7 @@ func executeWithPolicy[T any](ctx context.Context, policy sdkruntime.ExecutionPo
 		if policy.Timeout > 0 {
 			attemptCtx, cancel = context.WithTimeout(ctx, policy.Timeout)
 		}
+		attemptCtx = contextWithPolicyAttempt(attemptCtx, attempt)
 
 		result, err := operation(attemptCtx)
 		if cancel != nil {
@@ -1229,7 +1223,8 @@ func executeWithPolicy[T any](ctx context.Context, policy sdkruntime.ExecutionPo
 		if err == nil {
 			return result, nil
 		}
-		if errors.Is(err, types.ErrGuardrailBlocked) {
+		if errors.Is(err, types.ErrGuardrailBlocked) || base.IsLLMSelectAbort(err) ||
+			errors.Is(err, types.ErrActionPolicyUnavailable) || errors.Is(err, actionpolicy.ErrSessionConflict) {
 			return zero, err
 		}
 		lastErr = err
@@ -1258,6 +1253,20 @@ func executeWithPolicy[T any](ctx context.Context, policy sdkruntime.ExecutionPo
 	return zero, lastErr
 }
 
+type policyAttemptKey struct{}
+
+func contextWithPolicyAttempt(ctx context.Context, attempt int) context.Context {
+	return context.WithValue(ctx, policyAttemptKey{}, attempt)
+}
+
+func policyAttempt(ctx context.Context) int {
+	n, _ := ctx.Value(policyAttemptKey{}).(int)
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
 // executeWithPolicyErr is a convenience wrapper around [executeWithPolicy] for operations that return only an error.
 // Use this instead of executeWithPolicy when there is no meaningful return value.
 func executeWithPolicyErr(ctx context.Context, policy sdkruntime.ExecutionPolicy, operation func(ctx context.Context) error) error {
@@ -1282,7 +1291,7 @@ func (rt *LocalRuntime) invokeLLM(
 		}
 		in.Client = client
 	}
-	return runStep(ctx, input.stepRunner, stepID, func(stepCtx context.Context) (*base.LLMResult, error) {
+	res, err := runStep(ctx, input.stepRunner, stepID, func(stepCtx context.Context) (*base.LLMResult, error) {
 		if input.StreamingEnabled {
 			return executeWithPolicy(stepCtx, policies.LLM, func(attemptCtx context.Context) (*base.LLMResult, error) {
 				return rt.ExecuteLLMStream(attemptCtx, in)
@@ -1292,6 +1301,7 @@ func (rt *LocalRuntime) invokeLLM(
 			return rt.ExecuteLLM(attemptCtx, in)
 		})
 	})
+	return res, base.RestoreLLMSelectAbort(err)
 }
 
 func (rt *LocalRuntime) invokeLLMWithErrorControl(
@@ -1580,7 +1590,7 @@ func (rt *LocalRuntime) awaitBudgetApprovalStatus(ctx context.Context, input Age
 	rt.pendingApprovals.Store(token, resultCh)
 	defer rt.pendingApprovals.Delete(token)
 
-	rt.publishEventToChannel(ctx, input.ChannelName, buildEvent(token))
+	rt.publishInputEvent(ctx, input, buildEvent(token))
 
 	if input.ApprovalHandler != nil {
 		approvalTimeout := rt.approvalTaskTimeout()
@@ -1591,9 +1601,13 @@ func (rt *LocalRuntime) awaitBudgetApprovalStatus(ctx context.Context, input Age
 		return types.ApprovalStatusUnavailable
 	}
 
+	timer := time.NewTimer(rt.approvalTaskTimeout())
+	defer timer.Stop()
 	select {
 	case status := <-resultCh:
 		return status
+	case <-timer.C:
+		return types.ApprovalStatusTimedOut
 	case <-ctx.Done():
 		return types.ApprovalStatusRejected
 	}
@@ -1624,13 +1638,13 @@ func (rt *LocalRuntime) durableApprovalWait(
 	var stepToken string
 	status, err := runStep(ctx, input.stepRunner, stepID, func(stepCtx context.Context) (types.ApprovalStatus, error) {
 		stepToken = input.stepRunner.StepToken(stepCtx)
-		rt.publishEventToChannel(stepCtx, input.ChannelName, buildEvent(stepToken))
+		rt.publishInputEvent(stepCtx, input, buildEvent(stepToken))
 
 		if input.ApprovalHandler != nil {
 			req := buildRequest(stepToken)
 			req.Respond = rt.durableApprovalRespond(stepToken)
 			go func() {
-				handlerCtx, cancel := context.WithTimeout(context.Background(), timeout)
+				handlerCtx, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
 				input.ApprovalHandler(handlerCtx, req)
 			}()

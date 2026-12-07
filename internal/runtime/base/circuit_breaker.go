@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/agenticenv/agent-sdk-go/internal/types"
@@ -52,7 +53,9 @@ type CircuitBreakerToolState struct {
 }
 
 // CircuitBreaker is the per-run same-args / A-B-A-B tracker. Nil receiver is a no-op.
+// mu guards state so parallel tools and sub-agents can share one tracker.
 type CircuitBreaker struct {
+	mu    sync.Mutex
 	cfg   types.CircuitBreakerConfig
 	state CircuitBreakerState
 }
@@ -88,11 +91,13 @@ func (c *CircuitBreaker) enabled() bool {
 	return c != nil && (c.cfg.MaxConsecutiveSameArgs > 0 || c.cfg.PatternWindowSize >= 4)
 }
 
-// State returns a copy safe to persist.
+// State returns a deep copy safe to persist or hand to another goroutine.
 func (c *CircuitBreaker) State() CircuitBreakerState {
 	if c == nil {
 		return CircuitBreakerState{}
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	out := CircuitBreakerState{Tools: make(map[string]CircuitBreakerToolState, len(c.state.Tools))}
 	for k, v := range c.state.Tools {
 		v.Window = append([]string(nil), v.Window...)
@@ -102,10 +107,13 @@ func (c *CircuitBreaker) State() CircuitBreakerState {
 }
 
 // Restore replaces in-memory state after replay or continue-as-new.
+// The input map and windows are copied.
 func (c *CircuitBreaker) Restore(state CircuitBreakerState) {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if state.Tools == nil {
 		c.state.Tools = map[string]CircuitBreakerToolState{}
 		return
@@ -122,6 +130,8 @@ func (c *CircuitBreaker) IsTripped(name string, now time.Time) bool {
 	if !c.enabled() {
 		return false
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	st, ok := c.state.Tools[name]
 	if !ok || !st.Tripped {
 		return false
@@ -141,6 +151,8 @@ func (c *CircuitBreaker) RecordFailure(name string, args map[string]any, now tim
 	if !c.enabled() {
 		return false
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	st := c.state.Tools[name]
 	if st.Tripped {
 		c.state.Tools[name] = st
@@ -172,6 +184,8 @@ func (c *CircuitBreaker) RecordSuccess(name string) {
 	if !c.enabled() {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	st := c.state.Tools[name]
 	if st.Tripped {
 		return

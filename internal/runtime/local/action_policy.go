@@ -16,18 +16,6 @@ import (
 	durable "github.com/agenticenv/durable-go"
 )
 
-// actionToolOutput is the durable result of one tool call under an action policy.
-type actionToolOutput struct {
-	Content            string
-	Status             string
-	Cause              string
-	ResultDigest       string
-	DeliveredDigest    string
-	ExecutedArgsDigest string
-	ResultLabels       []string
-	Recheck            actionpolicy.Result
-}
-
 // actionLedger is the session advanced by this run's gate and record steps.
 type actionLedger struct {
 	session    actionpolicy.SessionState
@@ -168,41 +156,25 @@ func verdictAt(verdicts []base.ActionVerdict, idx int) *base.ActionVerdict {
 }
 
 func (rt *LocalRuntime) actionObservation(input AgentLoopInput, tc base.ToolCallRequest, iteration int, verdict *base.ActionVerdict) *base.ActionObservation {
-	obs := &base.ActionObservation{GatedDigest: verdict.ArgsDigest}
-	if len(rt.AgentConfig.Hooks) == 0 {
-		return obs
+	session := actionpolicy.SessionState{}
+	if input.actionLedger != nil {
+		session = input.actionLedger.session
 	}
-	obs.Recheck = func(ctx context.Context, args map[string]any) (actionpolicy.Result, string, error) {
-		session := actionpolicy.SessionState{}
-		if input.actionLedger != nil {
-			session = input.actionLedger.session
-		}
-		return rt.RecheckAction(ctx, base.ActionGateInput{RunID: input.RunID, Run: input.Action}, session, base.ActionCall{
-			ID: tc.ToolCallID, Tool: tc.ToolName, Kind: string(tc.ToolKind), Args: args, Iteration: iteration,
-		}, args)
-	}
-	return obs
+	return rt.ActionObservationFor(base.NewActionExecContext(input.RunID, input.Action, session, base.ActionCall{
+		ID: tc.ToolCallID, Tool: tc.ToolName, Kind: string(tc.ToolKind), Args: tc.Args, Iteration: iteration,
+	}, verdict))
 }
 
 func childActionContext(input AgentLoopInput, agentID, agentName string, call base.ToolCallRequest, query string) base.ActionRunContext {
-	child := input.Action
-	child.Task = query
-	child.ConversationID = ""
+	var labels []string
 	if input.actionLedger != nil {
-		child.InheritedLabels = append([]string(nil), input.actionLedger.session.Labels...)
+		labels = input.actionLedger.session.Labels
 	}
-	child.Delegation = append(append([]actionpolicy.Hop(nil), input.Action.Delegation...), actionpolicy.Hop{
-		AgentID: agentID, AgentName: agentName, RunID: input.RunID, ActionID: call.ToolCallID,
-	})
-	return child
+	return base.ChildActionContext(input.Action, labels, agentID, agentName, input.RunID, call.ToolCallID, query)
 }
 
 func (rt *LocalRuntime) deferralTimeout() time.Duration {
-	cfg := rt.AgentConfig.ActionPolicy.Resolved()
-	if cfg.DeferTimeout > 0 {
-		return cfg.DeferTimeout
-	}
-	return rt.approvalTaskTimeout()
+	return rt.DeferTimeout(rt.approvalTaskTimeout())
 }
 
 // waitActionDeferral pauses until the deferral is resolved.
@@ -213,12 +185,12 @@ func (rt *LocalRuntime) waitActionDeferral(
 	tc base.ToolCallRequest,
 	verdict *base.ActionVerdict,
 ) (types.ActionResolution, error) {
+	if input.ChannelName == "" && input.ApprovalHandler == nil {
+		return types.ActionResolution{Status: types.ApprovalStatusUnavailable, Method: actionpolicy.MethodUnavailable}, nil
+	}
 	timeout := rt.deferralTimeout()
 	if input.stepRunner != nil {
 		return rt.durableDeferralWait(ctx, input, iteration, idx, tc, verdict, timeout)
-	}
-	if input.ChannelName == "" && input.ApprovalHandler == nil {
-		return types.ActionResolution{Status: types.ApprovalStatusUnavailable, Method: actionpolicy.MethodUnavailable}, nil
 	}
 	token := base.PrefixActionToken(fmt.Sprintf("%s-%d-%d", input.RunID, iteration, idx))
 	ch := make(chan types.ActionResolution, 1)
@@ -275,7 +247,7 @@ func (rt *LocalRuntime) publishDeferral(
 	verdict *base.ActionVerdict,
 	timeout time.Duration,
 ) {
-	rt.publishEventToChannel(ctx, input.ChannelName, actionDeferredEvent(rt.AgentSpec.Name, tc, token, verdict))
+	rt.publishInputEvent(ctx, input, actionDeferredEvent(rt.AgentSpec.Name, tc, token, verdict))
 	if input.ApprovalHandler == nil {
 		return
 	}
@@ -285,33 +257,38 @@ func (rt *LocalRuntime) publishDeferral(
 		return req.Resolve(types.ActionResolution{Status: status, Method: actionpolicy.MethodHuman})
 	}
 	go func() {
-		handlerCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		handlerCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		input.ApprovalHandler(handlerCtx, req)
 	}()
 }
 
 func actionDeferredEvent(agentName string, tc base.ToolCallRequest, token string, verdict *base.ActionVerdict) events.AgentEvent {
-	return events.NewAgentCustomEvent(string(events.AgentCustomEventNameActionDeferred), types.ActionDeferredRequestValue{
-		AgentName: agentName, ToolCallID: tc.ToolCallID, ToolName: tc.ToolName,
-		ToolDisplayName: tc.ToolDisplayName, Args: tc.Args, ApprovalToken: token,
-		Reason: verdict.Reason, Rule: verdict.Rule,
-	})
+	return base.ActionDeferredEvent(base.ActionDeferredValue(agentName, tc.ToolCallID, tc.ToolName, tc.ToolDisplayName, tc.Args, token, verdict))
 }
 
 func actionDeferredRequest(agentName string, tc base.ToolCallRequest, token string, verdict *base.ActionVerdict, input AgentLoopInput) *types.ApprovalRequest {
-	return &types.ApprovalRequest{
-		Name: types.ApprovalRequestNameDeferral,
-		Value: types.ActionDeferredRequestValue{
-			AgentName: agentName, ToolCallID: tc.ToolCallID, ToolName: tc.ToolName,
-			ToolDisplayName: tc.ToolDisplayName, Args: tc.Args, ApprovalToken: token,
-			Reason: verdict.Reason, Rule: verdict.Rule,
-			Policy: &types.ActionApprovalInfo{
-				Decision: verdict.Result, Reason: verdict.Reason, Rule: verdict.Rule,
-				Intent: input.Action.Intent, Requester: input.Action.Requester, Labels: verdict.Labels,
-			},
+	value := base.ActionDeferredValue(agentName, tc.ToolCallID, tc.ToolName, tc.ToolDisplayName, tc.Args, token, verdict)
+	value.Policy = &types.ActionApprovalInfo{
+		Decision: verdict.Result, Reason: verdict.Reason, Rule: verdict.Rule,
+		Intent: input.Action.Intent, Requester: input.Action.Requester, Labels: verdict.Labels,
+	}
+	return &types.ApprovalRequest{Name: types.ApprovalRequestNameDeferral, Value: value}
+}
+
+func skippedToolResult(verdict *base.ActionVerdict, tc base.ToolCallRequest, content, cause string) toolResult {
+	done := toolResult{
+		message: interfaces.Message{
+			Role:       interfaces.MessageRoleTool,
+			Content:    content,
+			ToolName:   tc.ToolName,
+			ToolCallID: tc.ToolCallID,
 		},
 	}
+	if verdict != nil {
+		done.completion = base.NotExecutedCompletion(verdict.ToolCallID, content, cause)
+	}
+	return done
 }
 
 func policyDeniedResult(verdict *base.ActionVerdict, tc base.ToolCallRequest, content, cause string) toolResult {
@@ -328,19 +305,6 @@ func policyDeniedResult(verdict *base.ActionVerdict, tc base.ToolCallRequest, co
 			Cause:        cause,
 			ResultDigest: actionpolicy.DigestText(content),
 		},
-	}
-}
-
-func deferralCause(res types.ActionResolution) (cause, note string) {
-	switch res.Status {
-	case types.ApprovalStatusRejected:
-		return actionpolicy.CauseDeferralRejected, res.Note
-	case types.ApprovalStatusTimedOut:
-		return actionpolicy.CauseDeferralTimeout, ""
-	case types.ApprovalStatusUnavailable:
-		return actionpolicy.CauseApprovalUnavailable, ""
-	default:
-		return actionpolicy.CauseDeferralRejected, res.Note
 	}
 }
 

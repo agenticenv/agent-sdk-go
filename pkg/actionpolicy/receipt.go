@@ -135,6 +135,11 @@ type ReceiptOutcome struct {
 	DeliveredDigest    string `json:"deliveredDigest,omitempty"`
 	Error              string `json:"error,omitempty"`
 	RecheckResult      Result `json:"recheckResult,omitempty"`
+	// HookModified is set when a before-hook changed the gated arguments.
+	// HookArgsDigest is the digest of the changed arguments; Action.ArgsDigest
+	// remains the digest the decision receipt was signed over.
+	HookModified   bool   `json:"hookModified,omitempty"`
+	HookArgsDigest string `json:"hookArgsDigest,omitempty"`
 }
 
 // ReceiptChild is the delegated session summary recorded on the parent outcome.
@@ -228,7 +233,39 @@ func VerifyReceipt(r SignedReceipt, keys KeyResolver) (*Receipt, error) {
 	if err := json.Unmarshal(r.Payload, &body); err != nil {
 		return nil, fmt.Errorf("actionpolicy: receipt payload: %w", err)
 	}
+	if body.Identity.KeyID != r.KeyID {
+		return nil, fmt.Errorf("actionpolicy: receipt key id %q does not match signed key id %q", r.KeyID, body.Identity.KeyID)
+	}
+	bodyType := ReceiptTypeDecision
+	if body.Outcome != nil {
+		bodyType = ReceiptTypeOutcome
+	}
+	if r.Type != bodyType {
+		return nil, fmt.Errorf("actionpolicy: receipt type %q does not match signed body type %q", r.Type, bodyType)
+	}
+	if binder, ok := keys.(AgentKeyResolver); ok {
+		agentID, err := binder.AgentID(r.KeyID)
+		if err != nil {
+			return nil, err
+		}
+		if agentID != body.Identity.AgentID {
+			return nil, fmt.Errorf("actionpolicy: key %q is bound to agent %q, receipt names %q", r.KeyID, agentID, body.Identity.AgentID)
+		}
+	}
 	return &body, nil
+}
+
+// VerifyReceiptInRun is [VerifyReceipt] plus a check that the envelope ID is
+// [ReceiptID] of runID, the signed action id, and the signed type.
+func VerifyReceiptInRun(r SignedReceipt, keys KeyResolver, runID string) (*Receipt, error) {
+	body, err := VerifyReceipt(r, keys)
+	if err != nil {
+		return nil, err
+	}
+	if want := ReceiptID(runID, body.Action.ID, r.Type); r.ID != want {
+		return nil, fmt.Errorf("actionpolicy: receipt id %q does not match signed body", r.ID)
+	}
+	return body, nil
 }
 
 // VerifyAction checks that outcome is the signed outcome for decision.
@@ -256,26 +293,34 @@ func VerifyAction(decision, outcome SignedReceipt, keys KeyResolver) error {
 	return nil
 }
 
-// VerifyLedger checks the latest receipt for each id and the outcome hash chain.
+// VerifyLedger checks the latest receipt for each id and the outcome hash chain
+// of one complete session ledger. The chain must start at sequence 1 and every
+// receipt must name the same session. Outcomes bind to decisions by hash, so tool
+// call ids may repeat across runs.
 // A decision with no outcome returns an error naming that call as not completed.
 // head is the hash of the last ledger entry.
 func VerifyLedger(receipts []SignedReceipt, keys KeyResolver) (string, error) {
 	latest := latestByID(receipts)
-	decisions := make(map[string]SignedReceipt)
+	decisions := make(map[string]*Receipt)
 	var outcomes []parsedOutcome
-	seenDecisionAction := make(map[string]struct{})
+	sessionID, sessionSet := "", false
 	for _, receipt := range latest {
 		body, err := VerifyReceipt(receipt, keys)
 		if err != nil {
 			return "", err
 		}
+		if !sessionSet {
+			sessionID, sessionSet = body.Context.SessionID, true
+		} else if body.Context.SessionID != sessionID {
+			return "", fmt.Errorf("actionpolicy: call %s names session %q, want %q", body.Action.ID, body.Context.SessionID, sessionID)
+		}
 		switch receipt.Type {
 		case ReceiptTypeDecision:
-			if _, dup := seenDecisionAction[body.Action.ID]; dup {
+			hash := receipt.Hash()
+			if _, dup := decisions[hash]; dup {
 				return "", fmt.Errorf("actionpolicy: duplicate decision for call %s", body.Action.ID)
 			}
-			seenDecisionAction[body.Action.ID] = struct{}{}
-			decisions[body.Action.ID] = receipt
+			decisions[hash] = body
 		case ReceiptTypeOutcome:
 			if body.Ledger == nil {
 				return "", fmt.Errorf("actionpolicy: outcome for call %s has no ledger entry", body.Action.ID)
@@ -296,8 +341,8 @@ func VerifyLedger(receipts []SignedReceipt, keys KeyResolver) (string, error) {
 	var head string
 	for i, outcome := range outcomes {
 		entry := outcome.body.Ledger
-		if i == 0 && entry.Seq == 1 && entry.PrevHash != "" {
-			return "", fmt.Errorf("actionpolicy: ledger chain break at call %s", outcome.body.Action.ID)
+		if i == 0 && (entry.Seq != 1 || entry.PrevHash != "") {
+			return "", fmt.Errorf("actionpolicy: ledger does not start at sequence 1 (call %s has sequence %d)", outcome.body.Action.ID, entry.Seq)
 		}
 		if i > 0 {
 			if entry.PrevHash != head {
@@ -307,18 +352,18 @@ func VerifyLedger(receipts []SignedReceipt, keys KeyResolver) (string, error) {
 				return "", fmt.Errorf("actionpolicy: ledger sequence break at call %s", outcome.body.Action.ID)
 			}
 		}
-		decision, ok := decisions[outcome.body.Action.ID]
+		decision, ok := decisions[outcome.body.Prev]
 		if !ok {
-			return "", fmt.Errorf("actionpolicy: outcome for call %s has no decision", outcome.body.Action.ID)
+			return "", fmt.Errorf("actionpolicy: outcome for call %s is not bound to a decision", outcome.body.Action.ID)
 		}
-		if outcome.body.Prev != decision.Hash() {
-			return "", fmt.Errorf("actionpolicy: outcome for call %s is not bound to its decision", outcome.body.Action.ID)
+		if decision.Action.ID != outcome.body.Action.ID {
+			return "", fmt.Errorf("actionpolicy: outcome for call %s is bound to the decision for call %s", outcome.body.Action.ID, decision.Action.ID)
 		}
-		delete(decisions, outcome.body.Action.ID)
+		delete(decisions, outcome.body.Prev)
 		head = entry.Hash
 	}
-	for actionID := range decisions {
-		return "", fmt.Errorf("actionpolicy: action %s not completed", actionID)
+	for _, decision := range decisions {
+		return "", fmt.Errorf("actionpolicy: action %s not completed", decision.Action.ID)
 	}
 	return head, nil
 }
@@ -368,7 +413,7 @@ func verifySignature(r SignedReceipt, keys KeyResolver) error {
 	switch r.Alg {
 	case AlgEd25519:
 		key, ok := pub.(ed25519.PublicKey)
-		if !ok {
+		if !ok || len(key) != ed25519.PublicKeySize {
 			return fmt.Errorf("actionpolicy: key %s is not Ed25519", r.KeyID)
 		}
 		if !ed25519.Verify(key, r.Payload, r.Signature) {

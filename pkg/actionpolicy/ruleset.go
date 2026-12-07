@@ -76,8 +76,10 @@ type ruleSet struct {
 // the rule id and reason. Among the remaining rules, the highest priority match wins.
 // Equal priority with the same result uses the earlier rule. Equal priority with
 // different results returns DEFER with rule sdk:policy_conflict.
-// A matcher that returns [ErrContextMissing] returns DEFER. Any other matcher error
-// returns DENY with rule sdk:policy_error.
+// A matcher that returns [ErrContextMissing] returns DEFER with rule sdk:context_missing,
+// unless another rule denies the call: any forbidden match, a strictly higher priority
+// match, or, when the missing context is on a forbidden rule, a winning DENY.
+// Any other matcher error returns DENY with rule sdk:policy_error.
 func NewRuleSet(id, version string, def Result, rules ...Rule) (Policy, error) {
 	if id == "" || version == "" {
 		return nil, fmt.Errorf("actionpolicy: rule set id and version are required")
@@ -149,24 +151,52 @@ type hashRule struct {
 }
 
 func (rs *ruleSet) Evaluate(_ context.Context, req Request) (Decision, error) {
+	forbiddenMissing := false
 	for _, rule := range rs.rules {
 		if rule.Class != ClassForbidden {
 			continue
 		}
-		dec, done, err := matchRule(rule, req)
-		if err != nil || done {
-			return dec, err
+		ok, err := rule.Match(req)
+		if errors.Is(err, ErrContextMissing) {
+			forbiddenMissing = true
+			continue
+		}
+		if err != nil {
+			return decisionForMatchError(err), nil
+		}
+		if ok {
+			return materialize(rule, req), nil
 		}
 	}
 
+	dec := rs.evaluatePrioritized(req)
+	if forbiddenMissing && dec.Result != ResultDeny {
+		return contextMissingDecision(), nil
+	}
+	return dec, nil
+}
+
+// evaluatePrioritized picks the winning contextual or standard rule.
+// A rule whose matcher returns [ErrContextMissing] defers the call unless a
+// strictly higher priority rule matches.
+func (rs *ruleSet) evaluatePrioritized(req Request) Decision {
 	var winners []Rule
+	missing := false
+	missingPriority := 0
 	for _, rule := range rs.rules {
 		if rule.Class == ClassForbidden {
 			continue
 		}
 		ok, err := rule.Match(req)
+		if errors.Is(err, ErrContextMissing) {
+			if !missing || rule.Priority > missingPriority {
+				missing = true
+				missingPriority = rule.Priority
+			}
+			continue
+		}
 		if err != nil {
-			return decisionForMatchError(err), nil
+			return decisionForMatchError(err)
 		}
 		if !ok {
 			continue
@@ -179,32 +209,28 @@ func (rs *ruleSet) Evaluate(_ context.Context, req Request) (Decision, error) {
 			winners = append(winners, rule)
 		}
 	}
+	if missing && (len(winners) == 0 || missingPriority >= winners[0].Priority) {
+		return contextMissingDecision()
+	}
 	if len(winners) == 0 {
-		return Decision{Result: rs.def}, nil
+		return Decision{Result: rs.def}
 	}
 	first := winners[0].Decision.Result
 	for _, rule := range winners[1:] {
 		if rule.Decision.Result != first {
-			return Decision{Result: ResultDefer, Rule: RulePolicyConflict, Reason: "matching rules disagree"}, nil
+			return Decision{Result: ResultDefer, Rule: RulePolicyConflict, Reason: "matching rules disagree"}
 		}
 	}
-	return materialize(winners[0], req), nil
+	return materialize(winners[0], req)
 }
 
-func matchRule(rule Rule, req Request) (Decision, bool, error) {
-	ok, err := rule.Match(req)
-	if err != nil {
-		return decisionForMatchError(err), true, nil
-	}
-	if !ok {
-		return Decision{}, false, nil
-	}
-	return materialize(rule, req), true, nil
+func contextMissingDecision() Decision {
+	return Decision{Result: ResultDefer, Rule: RuleContextMissing, Reason: "context missing"}
 }
 
 func decisionForMatchError(err error) Decision {
 	if errors.Is(err, ErrContextMissing) {
-		return Decision{Result: ResultDefer, Rule: RuleContextMissing, Reason: "context missing"}
+		return contextMissingDecision()
 	}
 	reason := "policy error"
 	if err != nil && err.Error() != "" {
@@ -282,6 +308,27 @@ func PriorPending() Matcher {
 	return func(req Request) (bool, error) {
 		for _, prior := range req.Session.Actions {
 			if prior.Outcome == OutcomePending {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+}
+
+// IntentContains matches when the session intent contains any of phrases,
+// ignoring case. An empty intent returns [ErrContextMissing].
+func IntentContains(phrases ...string) Matcher {
+	lowered := make([]string, len(phrases))
+	for i, phrase := range phrases {
+		lowered[i] = strings.ToLower(phrase)
+	}
+	return func(req Request) (bool, error) {
+		if req.Session.Intent == "" {
+			return false, ErrContextMissing
+		}
+		intent := strings.ToLower(req.Session.Intent)
+		for _, phrase := range lowered {
+			if strings.Contains(intent, phrase) {
 				return true, nil
 			}
 		}
@@ -415,7 +462,8 @@ func ArgPattern(path string, re *regexp.Regexp) Matcher {
 }
 
 // ArgIn matches when the value at path equals one of values.
-// Numbers compare numerically. A missing path returns [ErrContextMissing].
+// Numbers compare numerically. Other values match only when they have the same
+// kind, so true never equals "true". A missing path returns [ErrContextMissing].
 func ArgIn(path string, values ...any) Matcher {
 	return func(req Request) (bool, error) {
 		value, err := lookupArg(req.Action.Args, path)
@@ -519,11 +567,19 @@ func asFloat(value any) (float64, bool) {
 }
 
 func argEqual(left, right any) bool {
-	if lf, ok := asFloat(left); ok {
-		rf, rok := asFloat(right)
-		return rok && lf == rf
+	lf, lnum := asFloat(left)
+	rf, rnum := asFloat(right)
+	if lnum || rnum {
+		return lnum && rnum && lf == rf
 	}
-	return fmt.Sprint(left) == fmt.Sprint(right)
+	lv, rv := reflect.ValueOf(left), reflect.ValueOf(right)
+	if lv.Kind() == reflect.String && rv.Kind() == reflect.String {
+		return lv.String() == rv.String()
+	}
+	if lv.Kind() == reflect.Bool && rv.Kind() == reflect.Bool {
+		return lv.Bool() == rv.Bool()
+	}
+	return reflect.DeepEqual(left, right)
 }
 
 func copySet(values []string) map[string]struct{} {

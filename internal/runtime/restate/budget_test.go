@@ -1,6 +1,7 @@
 package restate
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -56,6 +57,7 @@ func expectBudgetApprovalAwakeable(t *testing.T, ctx *mocks.MockContext, status 
 
 func TestExecuteAgentLoop_BudgetWaitForApproval_Approved(t *testing.T) {
 	rt := testRestateRuntime("budget-wait-ok")
+	rt.approvalHandler = func(context.Context, *types.ApprovalRequest) {}
 	rt.AgentConfig.Limits.MaxIterations = 3
 	rt.AgentConfig.Limits.ApprovalTimeout = 5 * time.Second
 	rt.AgentConfig.Limits.Budget = &types.BudgetConfig{
@@ -83,6 +85,7 @@ func TestExecuteAgentLoop_BudgetWaitForApproval_Approved(t *testing.T) {
 
 func TestExecuteAgentLoop_BudgetWaitForApproval_Denied(t *testing.T) {
 	rt := testRestateRuntime("budget-wait-deny")
+	rt.approvalHandler = func(context.Context, *types.ApprovalRequest) {}
 	rt.AgentConfig.Limits.MaxIterations = 3
 	rt.AgentConfig.Limits.ApprovalTimeout = 5 * time.Second
 	rt.AgentConfig.Limits.Budget = &types.BudgetConfig{

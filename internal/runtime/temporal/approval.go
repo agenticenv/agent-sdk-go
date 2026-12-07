@@ -5,10 +5,11 @@ import (
 	"fmt"
 
 	"github.com/agenticenv/agent-sdk-go/internal/events"
+	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
 )
 
-// ErrNotApprovalCustomEvent means the CUSTOM event name is not tool, delegation, or budget approval.
+// ErrNotApprovalCustomEvent means the CUSTOM event name is not tool, delegation, budget approval, or an action deferral.
 var ErrNotApprovalCustomEvent = errors.New("temporal: custom event is not a recognized approval kind")
 
 // toolApprovalFromEventValue copies the CUSTOM approval payload into an SDK approval value.
@@ -45,7 +46,7 @@ func budgetApprovalFromEventValue(ev events.AgentCustomEventBudgetValue) types.B
 
 // prepareApprovalFromCustomEvent parses a CUSTOM event and returns Name + Value as SDK types and the approval token for Temporal CompleteActivity.
 // Respond is nil; the caller must set it before calling types.ApprovalHandler.
-// Returns ErrNotApprovalCustomEvent when ev.Name is not tool, delegation, or budget approval.
+// Returns ErrNotApprovalCustomEvent when ev.Name is not tool, delegation, budget approval, or action_deferred.
 func prepareApprovalFromCustomEvent(ev *events.AgentCustomEvent) (req *types.ApprovalRequest, approvalToken string, err error) {
 	if ev == nil {
 		return nil, "", fmt.Errorf("temporal: nil custom event")
@@ -83,6 +84,18 @@ func prepareApprovalFromCustomEvent(ev *events.AgentCustomEvent) (req *types.App
 		v := budgetApprovalFromEventValue(raw)
 		return &types.ApprovalRequest{
 				Name:  types.ApprovalRequestNameBudget,
+				Value: v,
+			},
+			v.ApprovalToken,
+			nil
+	case events.AgentCustomEventNameActionDeferred:
+		v, err := base.ParseActionDeferredEvent(ev)
+		if err != nil {
+			return nil, "", err
+		}
+		v.Args = cloneArgsMap(v.Args)
+		return &types.ApprovalRequest{
+				Name:  types.ApprovalRequestNameDeferral,
 				Value: v,
 			},
 			v.ApprovalToken,

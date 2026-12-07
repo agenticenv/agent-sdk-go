@@ -2,6 +2,7 @@ package base
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,6 +81,37 @@ func TestCircuitBreaker_AlternatingPattern(t *testing.T) {
 	require.False(t, cb.IsTripped("search", now))
 	require.True(t, cb.RecordFailure("search", b, now))
 	require.True(t, cb.IsTripped("search", now))
+}
+
+func TestCircuitBreaker_ConcurrentAccess(t *testing.T) {
+	cb := testBreaker(t, 2, 4, time.Millisecond)
+	trippedAt := time.Now().Add(-time.Second)
+	args := map[string]any{"n": 1}
+	require.False(t, cb.RecordFailure("echo", args, trippedAt))
+	require.True(t, cb.RecordFailure("echo", args, trippedAt))
+	require.True(t, cb.IsTripped("echo", trippedAt))
+
+	now := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			name := "echo"
+			if i%2 == 0 {
+				name = "search"
+			}
+			callArgs := map[string]any{"n": i}
+			for n := 0; n < 40; n++ {
+				cb.IsTripped(name, now)
+				cb.RecordFailure(name, callArgs, now)
+				cb.RecordSuccess(name)
+				_ = cb.State()
+			}
+		}(i)
+	}
+	wg.Wait()
+	require.NotNil(t, cb.State().Tools)
 }
 
 func TestCircuitBreaker_ResetAfter(t *testing.T) {

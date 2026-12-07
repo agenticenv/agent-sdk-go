@@ -129,11 +129,21 @@ func (rt *RestateRuntime) Run(ctx context.Context, req *sdkruntime.RunRequest) (
 	if err != nil {
 		return nil, err
 	}
+	return rt.attachRunHandle(runID, invocationID), nil
+}
+
+// attachRunHandle builds a RunHandle and, when an approvalHandler is configured, starts an
+// approval loop that lives until the run completes.
+func (rt *RestateRuntime) attachRunHandle(runID, invocationID string) *runHandle {
 	handle := newRunHandle(runID, invocationID, rt)
 	if rt.approvalHandler != nil {
-		go rt.runApprovalLoop(context.Background(), runID, handle)
+		loopCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			defer cancel()
+			rt.runApprovalLoop(loopCtx, runID, handle)
+		}()
 	}
-	return handle, nil
+	return handle
 }
 
 // Stream starts a durable streaming agent loop via Restate ingress and returns a StreamHandle.
@@ -165,7 +175,7 @@ func (rt *RestateRuntime) GetRunHandle(ctx context.Context, runID string) (sdkru
 	if err != nil {
 		return nil, err
 	}
-	return newRunHandle(runID, invocationID, rt), nil
+	return rt.attachRunHandle(runID, invocationID), nil
 }
 
 // GetStreamHandle reconnects to an existing streaming run identified by runID.

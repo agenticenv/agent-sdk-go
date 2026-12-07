@@ -68,9 +68,11 @@ type httpResult struct {
 
 // approvalReply is sent from an approval handler goroutine back to the runApprovalLoop
 // poll goroutine once the user has made an approval decision.
+// resolution is set when the handler resolved an action deferral with [types.ApprovalRequest.Resolve].
 type approvalReply struct {
 	approvalToken string
 	status        types.ApprovalStatus
+	resolution    *types.ActionResolution
 }
 
 // ─── HTTP client construction ─────────────────────────────────────────────────
@@ -230,6 +232,7 @@ func (rt *RestateRuntime) sendAgentLoop(
 			SubAgentRoutes:   buildSubAgentRoutes(req.SubAgents),
 			MemoryScope:      memoryScope,
 			LLMClient:        req.LLMClient,
+			Action:           base.ActionRunContext{Requester: req.Requester},
 		},
 		AgentName:        strings.TrimSpace(rt.AgentSpec.Name),
 		LLMStreamEnabled: req.EnableLLMStream,
@@ -451,6 +454,23 @@ func (rt *RestateRuntime) doIngressHTTP(ctx context.Context, newRequest func(con
 
 // ─── Approval poll loop ───────────────────────────────────────────────────────
 
+// sendApprovalReply delivers reply without blocking the caller; a background send is abandoned
+// once the loop context is cancelled or the run completes.
+func sendApprovalReply(ctx context.Context, done <-chan struct{}, replyCh chan<- approvalReply, reply approvalReply) {
+	select {
+	case replyCh <- reply:
+		return
+	default:
+	}
+	go func() {
+		select {
+		case replyCh <- reply:
+		case <-done:
+		case <-ctx.Done():
+		}
+	}()
+}
+
 // runApprovalLoop polls AgentEventLog for CUSTOM approval events and dispatches each
 // to approvalHandler in a separate goroutine (so the poll loop is never blocked).
 // Used on the Run path when WithApprovalHandler is set; Stream uses Events + Approve instead.
@@ -469,7 +489,13 @@ func (rt *RestateRuntime) runApprovalLoop(ctx context.Context, runID string, han
 		case <-ctx.Done():
 			return
 		case reply := <-replyCh:
-			if err := rt.approve(ctx, reply.approvalToken, reply.status); err != nil && !errors.Is(err, types.ErrApprovalAlreadyResolved) {
+			var err error
+			if reply.resolution != nil {
+				err = rt.resolve(ctx, reply.approvalToken, *reply.resolution)
+			} else {
+				err = rt.approve(ctx, reply.approvalToken, reply.status)
+			}
+			if err != nil && !errors.Is(err, types.ErrApprovalAlreadyResolved) {
 				rt.logger.Error(ctx, "runtime approval completion failed",
 					slog.String("scope", "runtime"), slog.Any("error", err))
 			}
@@ -545,12 +571,14 @@ func (rt *RestateRuntime) runApprovalLoop(ctx context.Context, runID string, han
 				if status != types.ApprovalStatusRejected && status != types.ApprovalStatusApproved {
 					return errors.New("invalid approval status")
 				}
-				select {
-				case replyCh <- approvalReply{approvalToken: capturedToken, status: status}:
-				default:
-					go func() { replyCh <- approvalReply{approvalToken: capturedToken, status: status} }()
-				}
+				sendApprovalReply(ctx, handle.Done(), replyCh, approvalReply{approvalToken: capturedToken, status: status})
 				return nil
+			}
+			if _, isAction := base.ActionTokenRaw(capturedToken); isAction {
+				apprReq.Resolve = func(res types.ActionResolution) error {
+					sendApprovalReply(ctx, handle.Done(), replyCh, approvalReply{approvalToken: capturedToken, status: res.Status, resolution: &res})
+					return nil
+				}
 			}
 
 			// Each handler call runs in its own goroutine so the poll loop stays responsive.

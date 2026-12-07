@@ -46,6 +46,13 @@ type KeyResolver interface {
 	PublicKey(keyID string) (crypto.PublicKey, error)
 }
 
+// AgentKeyResolver is an optional [KeyResolver] extension. When implemented,
+// [VerifyReceipt] rejects receipts whose agent id differs from the key's agent.
+type AgentKeyResolver interface {
+	KeyResolver
+	AgentID(keyID string) (string, error)
+}
+
 type staticKeys struct {
 	keys map[string]crypto.PublicKey
 }

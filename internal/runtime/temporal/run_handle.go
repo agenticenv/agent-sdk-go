@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
+	"github.com/agenticenv/agent-sdk-go/internal/runtime/base"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
 	"github.com/agenticenv/agent-sdk-go/pkg/actionpolicy"
 )
@@ -192,7 +193,7 @@ func (h *runHandle) awaitCompletion() {
 // isApplicationWorkflowError reports run-complete failures that Temporal
 // serializes as ApplicationError (Go error chain dropped).
 func isApplicationWorkflowError(err error) bool {
-	return errors.Is(err, types.ErrBudgetExceeded) || errors.Is(err, types.ErrBudgetApprovalUnavailable) || errors.Is(err, types.ErrGuardrailBlocked) || errors.Is(err, types.ErrActionPolicyUnavailable) || errors.Is(err, actionpolicy.ErrSessionConflict) || errors.Is(err, types.ErrIdentityUnverified)
+	return errors.Is(err, types.ErrBudgetExceeded) || errors.Is(err, types.ErrBudgetApprovalUnavailable) || errors.Is(err, types.ErrGuardrailBlocked) || errors.Is(err, types.ErrActionPolicyUnavailable) || errors.Is(err, actionpolicy.ErrSessionConflict) || errors.Is(err, types.ErrIdentityUnverified) || base.IsLLMSelectAbort(err)
 }
 
 // mapWorkflowError restores SDK sentinels lost when Temporal serializes workflow
@@ -215,6 +216,8 @@ func mapWorkflowError(err error) error {
 		return actionpolicy.RestoreSessionConflict(err)
 	case strings.Contains(msg, types.ErrIdentityUnverified.Error()):
 		return types.RestoreIdentityUnverified(err)
+	case strings.Contains(msg, base.ErrLLMSelectAbort.Error()):
+		return base.RestoreLLMSelectAbort(err)
 	}
 	return err
 }

@@ -57,6 +57,9 @@ type agentLoopCore struct {
 	// LLMClient is a WithNamedLLMClients name for this run. Empty leaves the agent's selector or primary.
 	// Not copied onto a delegated sub-agent.
 	LLMClient string `json:"llm_client,omitempty"`
+	// Action is the requester and delegation context the action policy sees.
+	// Intent and Task default to UserPrompt.
+	Action base.ActionRunContext `json:"action"`
 }
 
 // AgentLoopRequest is the JSON ingress payload for AgentLoop.Run and .Stream.
@@ -110,9 +113,10 @@ type AgentLoopResult struct {
 // toolResult holds the output of a single tool execution step.
 // Mirrors toolResult in the local runtime.
 type toolResult struct {
-	message  interfaces.Message
-	failed   bool // true: hard error, ExecuteTool failure, or context cancellation
-	llmUsage *interfaces.LLMUsage
+	message    interfaces.Message
+	failed     bool // true: hard error, ExecuteTool failure, or context cancellation
+	llmUsage   *interfaces.LLMUsage
+	completion base.ActionCompletion
 }
 
 // toolCallState tracks per-tool approval and completion status during parallel execution.
@@ -120,6 +124,15 @@ type toolCallState struct {
 	tc       base.ToolCallRequest
 	approval types.ApprovalStatus
 	done     bool
+	// verdict is set when an action policy gated the call. completion and observed
+	// feed its outcome receipt; finish means the outcome is filled after the call ran.
+	verdict      *base.ActionVerdict
+	completion   base.ActionCompletion
+	observed     base.ActionObservation
+	finish       bool
+	paused       bool
+	approvalKind string
+	deferral     *types.ActionResolution
 }
 
 // pendingApproval holds the durable futures for one tool awaiting human approval.
@@ -131,8 +144,10 @@ type pendingApproval struct {
 
 // parallelExecFuture pairs a tool index with its RunAsync execution future.
 type parallelExecFuture struct {
-	index int
-	fut   restatesdk.RunAsyncFuture[string]
+	index     int
+	fut       restatesdk.RunAsyncFuture[string]
+	actionFut restatesdk.RunAsyncFuture[base.ActionToolOutput]
+	gated     bool
 }
 
 // User-facing content when a tool cannot run due to approval outcome.
@@ -285,7 +300,7 @@ func (rt *RestateRuntime) validateAgentName(agentName string) error {
 
 // isApplicationLoopError reports errors that finish the run (do not retry).
 func isApplicationLoopError(err error) bool {
-	return errors.Is(err, types.ErrBudgetExceeded) || errors.Is(err, types.ErrBudgetApprovalUnavailable) || errors.Is(err, types.ErrGuardrailBlocked) || errors.Is(err, types.ErrActionPolicyUnavailable) || errors.Is(err, actionpolicy.ErrSessionConflict)
+	return errors.Is(err, types.ErrBudgetExceeded) || errors.Is(err, types.ErrBudgetApprovalUnavailable) || errors.Is(err, types.ErrGuardrailBlocked) || errors.Is(err, types.ErrActionPolicyUnavailable) || errors.Is(err, actionpolicy.ErrSessionConflict) || base.IsLLMSelectAbort(err)
 }
 
 // terminalLoopError marks application-complete failures as Restate terminal so
@@ -306,6 +321,8 @@ func terminalLoopError(err error) error {
 		return fmt.Errorf("%w: %w", types.ErrActionPolicyUnavailable, restatesdk.ToTerminalError(err))
 	case errors.Is(err, actionpolicy.ErrSessionConflict):
 		return fmt.Errorf("%w: %w", actionpolicy.ErrSessionConflict, restatesdk.ToTerminalError(err))
+	case base.IsLLMSelectAbort(err):
+		return fmt.Errorf("%w: %w", base.ErrLLMSelectAbort, restatesdk.ToTerminalError(err))
 	}
 	return err
 }
@@ -391,6 +408,7 @@ func (rt *RestateRuntime) executeAgentLoop(ctx restatesdk.Context, input AgentLo
 				slog.String("conversationID", input.ConversationID),
 				slog.Any("error", err))
 		} else {
+			input.Action.Turns = rt.ActionTurns(convMsgs)
 			messages = append(convMsgs, messages...)
 			persistedCount = len(convMsgs)
 		}
@@ -487,7 +505,7 @@ func (rt *RestateRuntime) executeAgentLoop(ctx restatesdk.Context, input AgentLo
 		base.NoteLLMClientCall(telemetry, trackClients, llmResult.LLMClientName)
 		llmUsage = base.MergeLLMUsage(llmUsage, llmResult.Usage)
 		sel = sel.After(rt.AgentConfig.LLMSelector, input.LLMClient, llmResult.LLMClientName)
-		if budgetErr := rt.checkBudget(ctx, budgetTracker, enforceBudget, telemetry, llmResult.Usage, emit); budgetErr != nil {
+		if budgetErr := rt.checkBudget(ctx, budgetTracker, enforceBudget, telemetry, llmResult.Usage, input.IsStreamHandler || rt.approvalHandler != nil, emit); budgetErr != nil {
 			return &AgentLoopResult{Content: lastContent, LLMUsage: llmUsage, Telemetry: telemetry}, budgetErr
 		}
 
@@ -543,7 +561,7 @@ func (rt *RestateRuntime) executeAgentLoop(ctx restatesdk.Context, input AgentLo
 				}
 				base.NoteLLMClientCall(telemetry, trackClients, llmResult.LLMClientName)
 				llmUsage = base.MergeLLMUsage(llmUsage, llmResult.Usage)
-				if budgetErr := rt.checkBudget(ctx, budgetTracker, enforceBudget, telemetry, llmResult.Usage, emit); budgetErr != nil {
+				if budgetErr := rt.checkBudget(ctx, budgetTracker, enforceBudget, telemetry, llmResult.Usage, input.IsStreamHandler || rt.approvalHandler != nil, emit); budgetErr != nil {
 					return &AgentLoopResult{Content: lastContent, LLMUsage: llmUsage, Telemetry: telemetry}, budgetErr
 				}
 				messages = append(messages, interfaces.Message{Role: interfaces.MessageRoleAssistant, Content: llmResult.Content})
@@ -576,13 +594,13 @@ func (rt *RestateRuntime) executeAgentLoop(ctx restatesdk.Context, input AgentLo
 		switch toolExecMode {
 		case types.AgentToolExecutionModeParallel:
 			if rt.HasActionPolicy() {
-				toolResults, err = rt.executeToolsWithActionPolicy(ctx, &input, messageID, iter, llmResult.ToolCalls, policies, emit)
+				toolResults, err = rt.executeToolsWithActionPolicy(ctx, &input, messageID, iter, llmResult.ToolCalls, policies, emit, toolExecMode)
 			} else {
-				toolResults, err = rt.executeToolsParallel(ctx, input, messageID, iter, llmResult.ToolCalls, policies, emit)
+				toolResults, err = rt.executeToolsParallel(ctx, input, messageID, iter, llmResult.ToolCalls, policies, emit, nil)
 			}
 		case types.AgentToolExecutionModeSequential:
 			if rt.HasActionPolicy() {
-				toolResults, err = rt.executeToolsWithActionPolicy(ctx, &input, messageID, iter, llmResult.ToolCalls, policies, emit)
+				toolResults, err = rt.executeToolsWithActionPolicy(ctx, &input, messageID, iter, llmResult.ToolCalls, policies, emit, toolExecMode)
 			} else {
 				toolResults, err = rt.executeToolsSequential(ctx, input, messageID, iter, llmResult.ToolCalls, policies, emit)
 			}
@@ -617,7 +635,7 @@ func (rt *RestateRuntime) executeAgentLoop(ctx restatesdk.Context, input AgentLo
 			}
 			if res.llmUsage != nil {
 				llmUsage = base.MergeLLMUsage(llmUsage, res.llmUsage)
-				if budgetErr := rt.checkBudget(ctx, budgetTracker, enforceBudget, telemetry, res.llmUsage, emit); budgetErr != nil {
+				if budgetErr := rt.checkBudget(ctx, budgetTracker, enforceBudget, telemetry, res.llmUsage, input.IsStreamHandler || rt.approvalHandler != nil, emit); budgetErr != nil {
 					return &AgentLoopResult{Content: lastContent, LLMUsage: llmUsage, Telemetry: telemetry}, budgetErr
 				}
 			}
@@ -771,26 +789,40 @@ func (rt *RestateRuntime) executeToolsSequential(
 
 	results := make([]toolResult, len(toolCalls))
 	for idx, tc := range toolCalls {
-		res, err := rt.executeSingleTool(ctx, input, messageID, iteration, tc, policies, emit, nil)
-		if err != nil {
-			rt.logger.Info(ctx, "restate: sequential tool failed",
-				slog.String("scope", "loop"),
-				slog.Int("toolIndex", idx),
-				slog.String("toolName", tc.ToolName),
-				slog.Any("error", err))
-			res = toolResult{
-				message: interfaces.Message{
-					Role:       interfaces.MessageRoleTool,
-					Content:    "Tool execution failed: " + err.Error(),
-					ToolName:   tc.ToolName,
-					ToolCallID: tc.ToolCallID,
-				},
-				failed: true,
-			}
-		}
-		results[idx] = res
+		results[idx] = rt.executeSingleToolOrFail(ctx, input, messageID, iteration, tc, policies, emit, nil)
 	}
 	return results, nil
+}
+
+// executeSingleToolOrFail runs executeSingleTool and turns an error into a failed tool message.
+func (rt *RestateRuntime) executeSingleToolOrFail(
+	ctx restatesdk.Context,
+	input AgentLoopInput,
+	messageID string,
+	iteration int,
+	tc base.ToolCallRequest,
+	policies sdkruntime.ExecutionPolicies,
+	emit func(events.AgentEvent),
+	verdict *base.ActionVerdict,
+) toolResult {
+	res, err := rt.executeSingleTool(ctx, input, messageID, iteration, tc, policies, emit, verdict)
+	if err == nil {
+		return res
+	}
+	rt.logger.Info(ctx, "restate: tool failed",
+		slog.String("scope", "loop"),
+		slog.String("toolName", tc.ToolName),
+		slog.String("toolCallID", tc.ToolCallID),
+		slog.Any("error", err))
+	return toolResult{
+		message: interfaces.Message{
+			Role:       interfaces.MessageRoleTool,
+			Content:    "Tool execution failed: " + err.Error(),
+			ToolName:   tc.ToolName,
+			ToolCallID: tc.ToolCallID,
+		},
+		failed: true,
+	}
 }
 
 // executeToolsParallel executes tool authorisation and native tool calls concurrently using
@@ -800,6 +832,9 @@ func (rt *RestateRuntime) executeToolsSequential(
 //
 // Event pairing: TOOL_CALL_START/ARGS are emitted for all tools before any auth result is
 // processed. TOOL_CALL_END/RESULT always follow START for every tool, including auth failures.
+//
+// verdicts, when set, are the action-policy decisions in call order. Each result then
+// carries the completion for its outcome receipt.
 func (rt *RestateRuntime) executeToolsParallel(
 	ctx restatesdk.Context,
 	input AgentLoopInput,
@@ -808,13 +843,17 @@ func (rt *RestateRuntime) executeToolsParallel(
 	toolCalls []base.ToolCallRequest,
 	policies sdkruntime.ExecutionPolicies,
 	emit func(events.AgentEvent),
+	verdicts []base.ActionVerdict,
 ) ([]toolResult, error) {
 	n := len(toolCalls)
 	if n == 0 {
 		return nil, nil
 	}
 	if n == 1 {
-		return rt.executeToolsSequential(ctx, input, messageID, iteration, toolCalls, policies, emit)
+		if len(verdicts) == 0 {
+			return rt.executeToolsSequential(ctx, input, messageID, iteration, toolCalls, policies, emit)
+		}
+		return []toolResult{rt.executeSingleToolOrFail(ctx, input, messageID, iteration, toolCalls[0], policies, emit, &verdicts[0])}, nil
 	}
 
 	rt.logger.Info(ctx, "restate: tool execution (parallel)",
@@ -823,6 +862,9 @@ func (rt *RestateRuntime) executeToolsParallel(
 	states := make([]toolCallState, n)
 	for i, tc := range toolCalls {
 		states[i] = toolCallState{tc: tc, approval: types.ApprovalStatusApproved}
+		if i < len(verdicts) {
+			states[i].verdict = &verdicts[i]
+		}
 	}
 	results := make([]toolResult, n)
 
@@ -850,6 +892,58 @@ func (rt *RestateRuntime) executeToolsParallel(
 		}
 	}
 
+	// Step 1b: Apply action-policy verdicts. DENY and unapproved DEFER do not run.
+	for i := range states {
+		verdict := states[i].verdict
+		if verdict == nil {
+			continue
+		}
+		tc := states[i].tc
+		switch verdict.Result {
+		case actionpolicy.ResultDeny:
+			cause := verdict.Cause
+			if cause == "" {
+				cause = actionpolicy.CausePolicyDenied
+			}
+			content := base.ActionToolMessage(cause, verdict.Reason, "", tc.ToolName)
+			states[i].completion = base.NotExecutedCompletion(verdict.ToolCallID, content, cause)
+			writeResult(i, content, false)
+			continue
+		case actionpolicy.ResultDefer:
+			resolution, waitErr := rt.waitActionDeferral(ctx, input, tc, verdict, emit)
+			if waitErr != nil {
+				content := "Tool execution failed: " + waitErr.Error()
+				states[i].completion = base.FailedCompletion(verdict.ToolCallID, content, waitErr.Error())
+				writeResult(i, content, true)
+				continue
+			}
+			if resolution.Status != types.ApprovalStatusApproved {
+				cause, note := base.DeferralCause(resolution)
+				content := base.ActionToolMessage(cause, verdict.Reason, note, tc.ToolName)
+				if cause == actionpolicy.CauseApprovalUnavailable {
+					content = msgToolApprovalUnavailable
+				}
+				states[i].completion = base.DeferralCompletion(verdict, content, cause, resolution)
+				writeResult(i, content, false)
+				continue
+			}
+			resolved := resolution
+			states[i].deferral = &resolved
+			if base.HumanDeferralApproved(resolution) {
+				verdict.SkipApproval = true
+			}
+		}
+		if verdict.Result == actionpolicy.ResultModify && verdict.Args != nil {
+			states[i].tc.Args = verdict.Args
+		}
+		if verdict.Result == actionpolicy.ResultStepUp {
+			states[i].tc.NeedsApproval = true
+		}
+		if verdict.SkipApproval {
+			states[i].tc.NeedsApproval = false
+		}
+	}
+
 	// Step 2: Unknown names continue with a synthetic tool message (no authorize/execute).
 	for i := range states {
 		tc := states[i].tc
@@ -859,7 +953,11 @@ func (rt *RestateRuntime) executeToolsParallel(
 		if !tc.Unknown {
 			rt.NoteUnknownTool(context.Background(), rt.logger, tc.ToolName)
 		}
-		writeResult(i, base.UnknownToolMessage(tc.ToolName), false)
+		content := base.UnknownToolMessage(tc.ToolName)
+		if verdict := states[i].verdict; verdict != nil {
+			states[i].completion = base.NotExecutedCompletion(verdict.ToolCallID, content, actionpolicy.CauseUnknownTool)
+		}
+		writeResult(i, content, false)
 	}
 
 	for i := range states {
@@ -872,7 +970,11 @@ func (rt *RestateRuntime) executeToolsParallel(
 			continue
 		}
 		rt.NoteCircuitSkip(context.Background(), rt.logger, tc.ToolName)
-		writeResult(i, base.CircuitBreakerSkippedMessage(tc.ToolName), false)
+		content := base.CircuitBreakerSkippedMessage(tc.ToolName)
+		if verdict := states[i].verdict; verdict != nil {
+			states[i].completion = base.NotExecutedCompletion(verdict.ToolCallID, content, actionpolicy.CauseCircuitOpen)
+		}
+		writeResult(i, content, false)
 	}
 
 	// Step 3: Authorise remaining tools in parallel via RunAsync, then collect results.
@@ -900,6 +1002,9 @@ func (rt *RestateRuntime) executeToolsParallel(
 			if authResult.Reason != "" {
 				content = fmt.Sprintf("%s Reason: %s", content, authResult.Reason)
 			}
+			if verdict := states[i].verdict; verdict != nil {
+				states[i].completion = base.NotExecutedCompletion(verdict.ToolCallID, content, actionpolicy.CauseAuthorizationDenied)
+			}
 			writeResult(i, content, false)
 		}
 	}
@@ -910,6 +1015,11 @@ func (rt *RestateRuntime) executeToolsParallel(
 	for i := range states {
 		if states[i].done || !states[i].tc.NeedsApproval {
 			continue
+		}
+		states[i].paused = true
+		states[i].approvalKind = string(types.ApprovalRequestNameTool)
+		if _, isSubAgent := input.SubAgentRoutes[states[i].tc.ToolName]; isSubAgent {
+			states[i].approvalKind = string(types.ApprovalRequestNameSubAgent)
 		}
 		if !input.IsStreamHandler && rt.approvalHandler == nil {
 			states[i].approval = types.ApprovalStatusUnavailable
@@ -948,6 +1058,7 @@ func (rt *RestateRuntime) executeToolsParallel(
 			continue
 		}
 		tc := states[i].tc
+		states[i].finish = states[i].verdict != nil
 		switch states[i].approval {
 		case types.ApprovalStatusApproved:
 			if _, isSubAgent := input.SubAgentRoutes[tc.ToolName]; isSubAgent {
@@ -955,6 +1066,25 @@ func (rt *RestateRuntime) executeToolsParallel(
 				continue
 			}
 			toolPolicy := rt.toolExecutionPolicy(tc.ToolKind, policies)
+			if verdict := states[i].verdict; verdict != nil {
+				execCtx := rt.actionExecContext(input, tc, iteration, verdict)
+				execFuts = append(execFuts, parallelExecFuture{
+					index: i,
+					gated: true,
+					actionFut: restatesdk.RunAsync(ctx, func(runCtx restatesdk.RunContext) (base.ActionToolOutput, error) {
+						obs := rt.ActionObservationFor(execCtx)
+						text, err := rt.ExecuteTool(runCtx, base.ExecuteToolInput{
+							Logger: rt.logger, Tools: input.Tools, ToolName: tc.ToolName, Args: tc.Args,
+							ToolCallID: tc.ToolCallID, RunID: input.RunID, Iteration: iteration, Action: obs,
+						}, input.MemoryScope)
+						if err != nil {
+							return base.ActionToolOutput{}, err
+						}
+						return base.NewActionToolOutput(text, obs), nil
+					}, policyToRunOpts("tool-exec-"+tc.ToolCallID, toolPolicy)...),
+				})
+				continue
+			}
 			execFuts = append(execFuts, parallelExecFuture{
 				index: i,
 				fut: restatesdk.RunAsync(ctx, func(runCtx restatesdk.RunContext) (string, error) {
@@ -976,10 +1106,21 @@ func (rt *RestateRuntime) executeToolsParallel(
 		case types.ApprovalStatusTimedOut:
 			writeResult(i, msgToolApprovalTimedOut, false)
 		default:
+			states[i].finish = false
 			writeResult(i, fmt.Sprintf("unexpected approval status %q for tool %q", states[i].approval, tc.ToolName), true)
 		}
 	}
 	for _, ef := range execFuts {
+		if ef.gated {
+			out, execErr := ef.actionFut.Result()
+			if execErr != nil {
+				writeResult(ef.index, "Tool execution failed: "+execErr.Error(), true)
+				continue
+			}
+			states[ef.index].observed = out.Observation()
+			writeResult(ef.index, out.Content, false)
+			continue
+		}
 		content, execErr := ef.fut.Result()
 		if execErr != nil {
 			rt.logger.Info(ctx, "restate: parallel tool failed",
@@ -997,13 +1138,41 @@ func (rt *RestateRuntime) executeToolsParallel(
 			continue
 		}
 		tc := states[i].tc
-		content, usage, execErr := rt.delegateToSubAgent(ctx, input, tc, input.SubAgentRoutes[tc.ToolName], emit)
+		content, usage, childActions, execErr := rt.delegateToSubAgent(ctx, input, tc, input.SubAgentRoutes[tc.ToolName], emit)
 		if execErr != nil {
-			writeResult(i, "Tool execution failed: "+execErr.Error(), true)
+			states[i].finish = false
+			errText := execErr.Error()
+			content = "Tool execution failed: " + errText
+			if verdict := states[i].verdict; verdict != nil {
+				if done, msg, ok := base.FailedFromDelegation(verdict.ToolCallID, execErr); ok {
+					content = msg
+					states[i].completion = done
+				} else {
+					states[i].completion = base.FailedCompletion(verdict.ToolCallID, content, errText)
+				}
+			} else if _, msg, ok := base.FailedFromDelegation("", execErr); ok {
+				content = msg
+			}
+			writeResult(i, content, true)
 		} else {
+			if verdict := states[i].verdict; verdict != nil {
+				states[i].completion = base.ChildActionCompletion(verdict.ToolCallID, childActions)
+			}
 			writeResult(i, content, false)
 			results[i].llmUsage = usage
 		}
+	}
+	for i := range states {
+		verdict := states[i].verdict
+		if verdict == nil {
+			continue
+		}
+		results[i].completion = base.AnnotateOutcome(
+			states[i].completion, verdict.ToolCallID, results[i].message.Content, results[i].failed,
+			states[i].observed, states[i].tc.Args, verdict, states[i].deferral, base.StepUpClose{
+				Paused: states[i].paused, Kind: states[i].approvalKind, Status: states[i].approval,
+			},
+		)
 	}
 	return results, nil
 }
@@ -1026,6 +1195,7 @@ func (rt *RestateRuntime) executeSingleTool(
 		}
 	}
 
+	var deferralRes *types.ActionResolution
 	if verdict != nil && verdict.Result == actionpolicy.ResultDeny {
 		cause := verdict.Cause
 		if cause == "" {
@@ -1035,13 +1205,41 @@ func (rt *RestateRuntime) executeSingleTool(
 		emitToolComplete(emit, messageID, tc.ToolCallID, content)
 		return toolResult{message: interfaces.Message{
 			Role: interfaces.MessageRoleTool, Content: content, ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
-		}}, nil
+		}, completion: base.NotExecutedCompletion(verdict.ToolCallID, content, cause)}, nil
+	}
+	if verdict != nil && verdict.Result == actionpolicy.ResultDefer {
+		resolution, waitErr := rt.waitActionDeferral(ctx, input, tc, verdict, emit)
+		if waitErr != nil {
+			return toolResult{}, waitErr
+		}
+		if resolution.Status == types.ApprovalStatusApproved {
+			deferralRes = &resolution
+			if base.HumanDeferralApproved(resolution) {
+				verdict.SkipApproval = true
+			}
+		} else {
+			cause, note := base.DeferralCause(resolution)
+			content := base.ActionToolMessage(cause, verdict.Reason, note, tc.ToolName)
+			if cause == actionpolicy.CauseApprovalUnavailable {
+				content = msgToolApprovalUnavailable
+			}
+			emitToolComplete(emit, messageID, tc.ToolCallID, content)
+			return toolResult{
+				message: interfaces.Message{
+					Role: interfaces.MessageRoleTool, Content: content, ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
+				},
+				completion: base.DeferralCompletion(verdict, content, cause, resolution),
+			}, nil
+		}
 	}
 	if verdict != nil && verdict.Result == actionpolicy.ResultModify && verdict.Args != nil {
 		tc.Args = verdict.Args
 	}
-	if verdict != nil && (verdict.Result == actionpolicy.ResultStepUp || verdict.Result == actionpolicy.ResultDefer) {
+	if verdict != nil && verdict.Result == actionpolicy.ResultStepUp {
 		tc.NeedsApproval = true
+	}
+	if verdict != nil && verdict.SkipApproval {
+		tc.NeedsApproval = false
 	}
 
 	if base.IsUnknownTool(tc, input.Tools) {
@@ -1050,10 +1248,7 @@ func (rt *RestateRuntime) executeSingleTool(
 		}
 		content := base.UnknownToolMessage(tc.ToolName)
 		emitToolComplete(emit, messageID, tc.ToolCallID, content)
-		return toolResult{message: interfaces.Message{
-			Role: interfaces.MessageRoleTool, Content: content,
-			ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
-		}}, nil
+		return skippedRestateResult(verdict, tc, content, actionpolicy.CauseUnknownTool), nil
 	}
 
 	if input.circuitBreaker != nil && base.CountsTowardCircuitBreaker(tc.Unknown, tc.ToolKind) &&
@@ -1061,10 +1256,7 @@ func (rt *RestateRuntime) executeSingleTool(
 		rt.NoteCircuitSkip(context.Background(), rt.logger, tc.ToolName)
 		content := base.CircuitBreakerSkippedMessage(tc.ToolName)
 		emitToolComplete(emit, messageID, tc.ToolCallID, content)
-		return toolResult{message: interfaces.Message{
-			Role: interfaces.MessageRoleTool, Content: content,
-			ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
-		}}, nil
+		return skippedRestateResult(verdict, tc, content, actionpolicy.CauseCircuitOpen), nil
 	}
 
 	authResult, err := executeWithPolicy(ctx, "tool-auth-"+tc.ToolCallID, policies.ToolAuth, func(runCtx restatesdk.RunContext) (base.AuthorizeResult, error) {
@@ -1079,14 +1271,18 @@ func (rt *RestateRuntime) executeSingleTool(
 			content = fmt.Sprintf("%s Reason: %s", content, authResult.Reason)
 		}
 		emitToolComplete(emit, messageID, tc.ToolCallID, content)
-		return toolResult{message: interfaces.Message{
-			Role: interfaces.MessageRoleTool, Content: content,
-			ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
-		}}, nil
+		return skippedRestateResult(verdict, tc, content, actionpolicy.CauseAuthorizationDenied), nil
 	}
 
 	approvalStatus := types.ApprovalStatusApproved
+	_, isSubAgentEarly := input.SubAgentRoutes[tc.ToolName]
+	approvalKind := string(types.ApprovalRequestNameTool)
+	if isSubAgentEarly {
+		approvalKind = string(types.ApprovalRequestNameSubAgent)
+	}
+	var approvalPaused bool
 	if tc.NeedsApproval {
+		approvalPaused = true
 		if !input.IsStreamHandler && rt.approvalHandler == nil {
 			approvalStatus = types.ApprovalStatusUnavailable
 		} else {
@@ -1100,13 +1296,48 @@ func (rt *RestateRuntime) executeSingleTool(
 	var content string
 	failed := false
 	var llmUsage *interfaces.LLMUsage
+	var completion base.ActionCompletion
+	var observed base.ActionObservation
 	subAgentRoute, isSubAgent := input.SubAgentRoutes[tc.ToolName]
 	switch approvalStatus {
 	case types.ApprovalStatusApproved:
 		if isSubAgent {
-			content, llmUsage, err = rt.delegateToSubAgent(ctx, input, tc, subAgentRoute, emit)
+			var childActions *types.ActionSummary
+			content, llmUsage, childActions, err = rt.delegateToSubAgent(ctx, input, tc, subAgentRoute, emit)
 			if err != nil {
-				return toolResult{}, err
+				id := ""
+				if verdict != nil {
+					id = verdict.ToolCallID
+				}
+				if done, msg, ok := base.FailedFromDelegation(id, err); ok {
+					content = msg
+					completion = done
+				} else {
+					return toolResult{}, err
+				}
+			} else if verdict != nil {
+				completion = base.ChildActionCompletion(verdict.ToolCallID, childActions)
+			}
+		} else if verdict != nil {
+			execCtx := rt.actionExecContext(input, tc, iteration, verdict)
+			toolPolicy := rt.toolExecutionPolicy(tc.ToolKind, policies)
+			out, execErr := executeWithPolicy(ctx, "tool-exec-"+tc.ToolCallID, toolPolicy, func(runCtx restatesdk.RunContext) (base.ActionToolOutput, error) {
+				obs := rt.ActionObservationFor(execCtx)
+				text, err := rt.ExecuteTool(runCtx, base.ExecuteToolInput{
+					Logger: rt.logger, Tools: input.Tools, ToolName: tc.ToolName, Args: tc.Args,
+					ToolCallID: tc.ToolCallID, RunID: input.RunID, Iteration: iteration, Action: obs,
+				}, input.MemoryScope)
+				if err != nil {
+					return base.ActionToolOutput{}, err
+				}
+				return base.NewActionToolOutput(text, obs), nil
+			})
+			if execErr != nil {
+				content = "Tool execution failed: " + execErr.Error()
+				failed = true
+			} else {
+				content = out.Content
+				observed = out.Observation()
 			}
 		} else {
 			toolPolicy := rt.toolExecutionPolicy(tc.ToolKind, policies)
@@ -1139,10 +1370,26 @@ func (rt *RestateRuntime) executeSingleTool(
 	}
 
 	emitToolComplete(emit, messageID, tc.ToolCallID, content)
+	if verdict != nil {
+		completion = base.AnnotateOutcome(completion, verdict.ToolCallID, content, failed, observed, tc.Args, verdict, deferralRes, base.StepUpClose{
+			Paused: approvalPaused, Kind: approvalKind, Status: approvalStatus,
+		})
+	}
 	return toolResult{message: interfaces.Message{
 		Role: interfaces.MessageRoleTool, Content: content,
 		ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
-	}, failed: failed, llmUsage: llmUsage}, nil
+	}, failed: failed, llmUsage: llmUsage, completion: completion}, nil
+}
+
+func skippedRestateResult(verdict *base.ActionVerdict, tc base.ToolCallRequest, content, cause string) toolResult {
+	done := toolResult{message: interfaces.Message{
+		Role: interfaces.MessageRoleTool, Content: content,
+		ToolName: tc.ToolName, ToolCallID: tc.ToolCallID,
+	}}
+	if verdict != nil {
+		done.completion = base.NotExecutedCompletion(verdict.ToolCallID, content, cause)
+	}
+	return done
 }
 
 // awaitApproval creates a Restate awakeable, emits the approval CUSTOM event with the token,
@@ -1207,6 +1454,7 @@ func (rt *RestateRuntime) checkBudget(
 	enforceBudget bool,
 	telemetry *types.AgentTelemetry,
 	usage *interfaces.LLMUsage,
+	approvalAvailable bool,
 	emit func(events.AgentEvent),
 ) error {
 	if !enforceBudget || tracker == nil {
@@ -1219,15 +1467,17 @@ func (rt *RestateRuntime) checkBudget(
 	if budgetErr == nil {
 		return nil
 	}
-	return rt.handleBudgetExceeded(ctx, tracker, telemetry, budgetErr, emit)
+	return rt.handleBudgetExceeded(ctx, tracker, telemetry, budgetErr, approvalAvailable, emit)
 }
 
 // handleBudgetExceeded applies OnExceeded: stop the run, or wait for approval then continue.
+// Once MaxApprovals is exhausted it stops; with no approval channel it returns ErrBudgetApprovalUnavailable.
 func (rt *RestateRuntime) handleBudgetExceeded(
 	ctx restatesdk.Context,
 	tracker *base.BudgetTracker,
 	telemetry *types.AgentTelemetry,
 	budgetErr error,
+	approvalAvailable bool,
 	emit func(events.AgentEvent),
 ) error {
 	cfg := rt.AgentConfig.Limits.Budget
@@ -1240,7 +1490,11 @@ func (rt *RestateRuntime) handleBudgetExceeded(
 		slog.String("action", string(action)),
 		slog.String("detail", budgetErr.Error()))
 
-	if action == types.BudgetWaitForApproval {
+	if action == types.BudgetWaitForApproval && !tracker.ApprovalsExhausted() {
+		if !approvalAvailable {
+			telemetry.Run.FinishReason = types.FinishReasonBudgetExceeded
+			return fmt.Errorf("%w: %s", types.ErrBudgetApprovalUnavailable, budgetErr.Error())
+		}
 		approved, waitErr := rt.awaitBudgetApproval(ctx, tracker, budgetErr.Error(), emit)
 		if waitErr != nil {
 			telemetry.Run.FinishReason = types.FinishReasonBudgetExceeded
@@ -1410,7 +1664,7 @@ func (rt *RestateRuntime) conversationMemoryEnabled(input AgentLoopInput) bool {
 func executeWithPolicy[T any](ctx restatesdk.Context, name string, policy sdkruntime.ExecutionPolicy, fn func(restatesdk.RunContext) (T, error)) (T, error) {
 	out, err := restatesdk.Run(ctx, func(runCtx restatesdk.RunContext) (T, error) {
 		v, err := fn(runCtx)
-		if err != nil && errors.Is(err, types.ErrGuardrailBlocked) {
+		if isNonRetryableStepError(err) {
 			var zero T
 			return zero, restatesdk.ToTerminalError(err)
 		}
@@ -1418,9 +1672,25 @@ func executeWithPolicy[T any](ctx restatesdk.Context, name string, policy sdkrun
 	}, policyToRunOpts(name, policy)...)
 	if err != nil {
 		var zero T
-		return zero, fmt.Errorf("%s: %w", name, types.RestoreGuardrailBlocked(err))
+		return zero, fmt.Errorf("%s: %w", name, restoreStepError(err))
 	}
 	return out, nil
+}
+
+// isNonRetryableStepError reports deterministic step failures that must not be retried.
+func isNonRetryableStepError(err error) bool {
+	return err != nil && (errors.Is(err, types.ErrGuardrailBlocked) ||
+		base.IsLLMSelectAbort(err) ||
+		errors.Is(err, types.ErrActionPolicyUnavailable) ||
+		errors.Is(err, actionpolicy.ErrSessionConflict))
+}
+
+// restoreStepError re-wraps sentinels dropped by ToTerminalError (message only).
+func restoreStepError(err error) error {
+	err = types.RestoreGuardrailBlocked(err)
+	err = base.RestoreLLMSelectAbort(err)
+	err = types.RestoreActionPolicyUnavailable(err)
+	return actionpolicy.RestoreSessionConflict(err)
 }
 
 // executeWithPolicyErr is executeWithPolicy for steps that return only an error.
