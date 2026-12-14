@@ -89,6 +89,8 @@ func moderate(ctx context.Context, in guardrail.Input) (guardrail.Decision, erro
 
 `guardrail.New` does not check the function. A nil function fails the step when it runs. Guardrails must be safe for concurrent `Run` and `Stream` calls.
 
+Call your own model from this function and score `in.Text`. Return `guardrail.Deny` or `guardrail.Modify` from that score. [System One](/examples/system-one) shows the call on the prompt and the reply.
+
 ## Streaming
 
 When any output guardrail is registered, assistant text is held and sent once, after the check. A modify is that one message. A deny sends no assistant text. Reasoning deltas still stream and are not checked.

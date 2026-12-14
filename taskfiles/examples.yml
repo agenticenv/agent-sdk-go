@@ -216,6 +216,7 @@ tasks:
         - NAME: agent_with_tools/custom
         - NAME: agent_with_tools/dynamic_registry
         - NAME: agent_with_hooks
+        - NAME: agent_with_jev
         - NAME: agent_with_execution_config
         - NAME: agent_with_tools/authorizer
         - NAME: agent_with_json_response

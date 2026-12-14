@@ -122,6 +122,16 @@ Used when `AGENT_RUNTIME=restate`. See also [restate-setup.md](https://github.co
 | `OTLP_PROTOCOL` | `grpc` (default) or `http` |
 | `OTLP_INSECURE` | `true` for plaintext local collectors |
 
+### System One
+
+Used by [System One](/examples/system-one) (`agent_with_jev`). These call the TypeSafe Jev HTTP API. The run fails when `JEV_API_KEY` is empty. Put the key in `examples/.env`.
+
+| Variable | Description |
+|---|---|
+| `JEV_API_KEY` | TypeSafe Jev API key. Required |
+| `JEV_BASE_URL` | Score endpoint. Default `https://api.typesafe.ai/v1/systemone` |
+| `JEV_MODEL` | Model name. Default `jev-latest` |
+
 ### Retriever and memory
 
 | Variable | Description |

@@ -65,6 +65,8 @@ result, err := agentRun.Get(ctx)
 
 For a **non-blocking** wait, use the same handler and select on `agentRun.Done()` before `Get` — see [Non-blocking Run](/examples/nonblocking-run).
 
+Call your own model from the handler. A high score asks for approval. A low score continues. [System One](/examples/system-one) shows that call.
+
 ### Approval request types
 
 | `ApprovalRequest.Name` | Parse with | Fields |
@@ -226,6 +228,9 @@ The CUSTOM approval event is delivered once. If you already responded before the
   </Card>
   <Card title="Non-blocking Run" icon="play" href="/examples/nonblocking-run" horizontal>
     Non-blocking run with approval handler
+  </Card>
+  <Card title="System One" icon="play" href="/examples/system-one" horizontal>
+    A high score asks for approval
   </Card>
 </CardGroup>
 

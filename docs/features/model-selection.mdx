@@ -36,6 +36,8 @@ agent.WithLLMSelector(agent.LLMSelectorConfig{
 
 `info.Request` is the request about to be sent, after `BeforeLLM` hooks. Do not edit it here. Change the request from a `BeforeLLM` hook. `info.Usage` is token usage so far in this run, before the call about to be made. `info.Current` is the client that answered the previous call (`""` is the primary). `info.FinalCall` is true on the last no-tools call after `MaxIterations`.
 
+Call your own model from `Select`, or before `Run`, and use the score to choose the client name. [System One](/examples/system-one) shows that call.
+
 Two modes:
 
 | Mode | When the function runs | What sticks |
@@ -72,5 +74,8 @@ A sub-agent does not inherit the parent's `LLMClient`. Give each sub-agent its o
 <CardGroup cols={2}>
   <Card title="Model Selection" icon="play" href="/examples/model-selection" horizontal>
     Per-run override, sensitive prompts, cheap tool rounds
+  </Card>
+  <Card title="System One" icon="play" href="/examples/system-one" horizontal>
+    Use a score to choose the client
   </Card>
 </CardGroup>

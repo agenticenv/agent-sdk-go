@@ -251,6 +251,8 @@ The harness pattern applies to any framework:
 
 For live LLM evals, swap the mock client in `eval-harness/runner/setup/` with a real provider and keep the same output envelope.
 
+After `Run`, score the finished reply in your eval script and record it. [System One](/examples/system-one) shows that call.
+
 ## Related
 
 <CardGroup cols={2}>
@@ -261,5 +263,9 @@ For live LLM evals, swap the mock client in `eval-harness/runner/setup/` with a 
 
   <Card title="Benchmarks" icon="bolt" href="/testing/benchmarks" horizontal>
     Load and concurrency testing
+  </Card>
+
+  <Card title="System One" icon="play" href="/examples/system-one" horizontal>
+    Record a score after the run
   </Card>
 </CardGroup>
