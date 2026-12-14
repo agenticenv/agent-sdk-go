@@ -246,12 +246,18 @@ agent.WithHooks("retrieval", agent.AgentHooks{
 | Memory tenant isolation | `BeforeMemoryLoad`, `BeforeMemoryStore` |
 | Control what gets persisted | `BeforeMemoryStore` |
 | Audit memory reads / writes | `AfterMemoryLoad`, `AfterMemoryStore` |
+| Score text with your own model | `BeforeLLM`, `AfterLLM`, `BeforeTool`, `AfterTool`, `BeforeRetrieve`, `AfterRetrieve`, `BeforeMemoryStore`, `AfterMemoryLoad`. See [System One](/examples/system-one) |
+
+Call your own model from the hook that sees the text. [System One](/examples/system-one) shows that call on the prompt, the reply, tool arguments, retrieved documents, and memory.
 
 ## Example
 
 <CardGroup cols={2}>
   <Card title="Hooks" icon="play" href="/examples/hooks" horizontal>
     PII scrubbing, retrieval filtering, memory tenant isolation — every hook point registered
+  </Card>
+  <Card title="System One" icon="play" href="/examples/system-one" horizontal>
+    Score a prompt, reply, tool call, document, or memory text from a hook
   </Card>
   <Card title="Error Control" icon="play" href="/examples/error-control" horizontal>
     Fallback, extend iterations, breaker — separate from WithHooks

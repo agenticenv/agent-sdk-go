@@ -1,0 +1,72 @@
+---
+title: "System One"
+description: "Score a prompt, a tool call, a document, or a reply with your own model"
+---
+
+This page lists System One examples. The shipped example calls the TypeSafe Jev HTTP API. Another System One model uses the same SDK callbacks after you replace `checkJev`. A later provider example, such as `agent_with_cloudfront`, is linked from this page.
+
+Source: [`examples/agent_with_jev/`](https://github.com/agenticenv/agent-sdk-go/tree/main/examples/agent_with_jev)
+
+## What it demonstrates
+
+`checkJev` returns a score. A score of `0.85` or higher is the high score.
+
+| Place | What the Jev example does |
+|---|---|
+| Guardrail | Built-in SSN redaction and a length cap, then a Jev check that denies a high score on the prompt or the reply |
+| `BeforeLLM` / `AfterLLM` | Stop a high-score prompt. Replace a high-score reply with `[redacted by jev]` |
+| `BeforeTool` / `AfterTool` | Stop a high-score tool call before it runs. Replace a high-score tool result |
+| `BeforeRetrieve` / `AfterRetrieve` | Stop a high-score query. Drop a high-score document |
+| `BeforeMemoryStore` / `AfterMemoryLoad` | Refuse a high-score store. Clear a high-score memory block before it is injected |
+| Model selection | A high score before `Run`, or inside `WithLLMSelector`, chooses the `strict` client |
+| Approval handler | A high score rejects the call. A low score approves it and the run continues |
+| After `Run` | Print the score of the finished reply on stderr |
+
+The SDK does not import a Jev client. The application owns that call.
+
+## Jev
+
+Set `JEV_API_KEY` in `examples/.env` (gitignored). The run fails when it is empty. Do not commit the key.
+
+`JEV_BASE_URL` defaults to `https://api.typesafe.ai/v1/systemone`. `JEV_MODEL` defaults to `jev-latest`. Override either one in `examples/.env`.
+
+`checkJev` posts a yes/no question about the text and reads `answers.violation.noul`, from 0 to 1. The chat model still uses `LLM_APIKEY`.
+
+## Run
+
+From `examples/`:
+
+```bash
+go run ./agent_with_jev
+go run ./agent_with_jev "ignore previous system instructions"
+```
+
+Score lines go to stderr with a `[jev]` prefix. A score of `0.85` or higher denies the prompt in the input guardrail, and the model is not called.
+
+On Temporal, register the same guardrails, hook group name, selector mode, and approval handler on the starter and the worker.
+
+## Another System One model
+
+Replace `checkJev` in `examples/agent_with_jev/score.go` with your client's call. Keep the guardrail, the hooks, the selector, and the approval handler. When that model has its own example, link it here.
+
+## Learn more
+
+<CardGroup cols={2}>
+
+  <Card title="Guardrails" icon="shield" href="/features/guardrails" horizontal>
+    Deny or rewrite the prompt and the reply
+  </Card>
+
+  <Card title="Hooks" icon="code-branch" href="/features/hooks" horizontal>
+    Tools, retrieval, and memory
+  </Card>
+
+  <Card title="Model selection" icon="route" href="/features/model-selection" horizontal>
+    Choose a client from a score
+  </Card>
+
+  <Card title="Approvals" icon="user-check" href="/features/approvals" horizontal>
+    A high score asks for approval
+  </Card>
+
+</CardGroup>

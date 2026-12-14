@@ -192,7 +192,8 @@
               "examples/guardrails",
               "examples/action-policy",
               "examples/approvals",
-              "examples/hooks"
+              "examples/hooks",
+              "examples/system-one"
             ]
           },
           {
