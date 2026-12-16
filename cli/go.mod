@@ -16,7 +16,7 @@ require (
 require (
 	cloud.google.com/go v0.123.0 // indirect
 	cloud.google.com/go/auth v0.23.2 // indirect
-	cloud.google.com/go/compute/metadata v0.9.0 // indirect
+	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	github.com/a2aproject/a2a-go/v2 v2.9.0 // indirect
 	github.com/agenticenv/durable-go v0.1.5 // indirect
 	github.com/anthropics/anthropic-sdk-go v1.84.0 // indirect
@@ -43,7 +43,7 @@ require (
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0 // indirect
 	github.com/invopop/jsonschema v0.14.0 // indirect
-	github.com/modelcontextprotocol/go-sdk v1.9.0 // indirect
+	github.com/modelcontextprotocol/go-sdk v1.9.1 // indirect
 	github.com/mr-tron/base58 v1.3.0 // indirect
 	github.com/nexus-rpc/nexus-proto-annotations v0.1.0 // indirect
 	github.com/nexus-rpc/sdk-go v0.8.0 // indirect
@@ -51,7 +51,7 @@ require (
 	github.com/openai/openai-go/v3 v3.111.0 // indirect
 	github.com/pb33f/ordered-map/v2 v2.3.1 // indirect
 	github.com/redis/go-redis/v9 v9.24.1 // indirect
-	github.com/restatedev/sdk-go v1.2.0 // indirect
+	github.com/restatedev/sdk-go v1.2.1 // indirect
 	github.com/robfig/cron v1.2.0 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
@@ -83,8 +83,8 @@ require (
 	go.opentelemetry.io/otel/trace v1.48.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.11.0 // indirect
 	go.opentelemetry.io/proto/slim/otlp v1.11.1 // indirect
-	go.temporal.io/api v1.64.4 // indirect
-	go.temporal.io/sdk v1.52.0 // indirect
+	go.temporal.io/api v1.64.6 // indirect
+	go.temporal.io/sdk v1.53.0 // indirect
 	go.temporal.io/sdk/contrib/opentelemetry v0.9.0 // indirect
 	go.temporal.io/sdk/contrib/workflowstreams v0.1.1 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
@@ -98,9 +98,9 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	google.golang.org/api v0.295.0 // indirect
-	google.golang.org/genai v1.80.0 // indirect
+	google.golang.org/genai v1.82.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20261202194610-22e8acf14972 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972 // indirect
-	google.golang.org/grpc v1.85.0 // indirect
+	google.golang.org/grpc v1.86.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
