@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"testing"
+	"time"
 
 	sdkruntime "github.com/agenticenv/agent-sdk-go/internal/runtime"
 	"github.com/agenticenv/agent-sdk-go/internal/types"
@@ -113,6 +114,41 @@ func TestOutcomeReceipt_RecordsHookModifiedDigest(t *testing.T) {
 	require.Equal(t, mutated, body.Outcome.HookArgsDigest)
 	require.Equal(t, gated, body.Action.ArgsDigest)
 	require.Equal(t, mutated, body.Outcome.ExecutedArgsDigest)
+}
+
+func TestOutcomeReceipt_StampsDeferralResolvedAt(t *testing.T) {
+	rt := newRecheckRuntime(t, nil)
+	cfg := rt.AgentConfig.ActionPolicy.Resolved()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	already := now.Add(-time.Minute)
+
+	t.Run("stamps zero ResolvedAt from Now", func(t *testing.T) {
+		done := ActionCompletion{
+			Deferral: &actionpolicy.ReceiptDeferral{Reason: "needs review", Method: actionpolicy.MethodHuman},
+		}
+		body := rt.outcomeReceipt(cfg, ActionRecordInput{Now: now}, actionpolicy.SessionState{}, ActionVerdict{}, done, actionpolicy.LedgerEntry{})
+		require.NotNil(t, body.Deferral)
+		require.Equal(t, now, body.Deferral.ResolvedAt)
+		require.True(t, done.Deferral.ResolvedAt.IsZero(), "must not mutate the completion deferral")
+	})
+
+	t.Run("keeps an existing ResolvedAt", func(t *testing.T) {
+		done := ActionCompletion{
+			Deferral: &actionpolicy.ReceiptDeferral{Reason: "needs review", Method: actionpolicy.MethodHuman, ResolvedAt: already},
+		}
+		body := rt.outcomeReceipt(cfg, ActionRecordInput{Now: now}, actionpolicy.SessionState{}, ActionVerdict{}, done, actionpolicy.LedgerEntry{})
+		require.NotNil(t, body.Deferral)
+		require.Equal(t, already, body.Deferral.ResolvedAt)
+	})
+
+	t.Run("leaves ResolvedAt zero when Now is zero", func(t *testing.T) {
+		done := ActionCompletion{
+			Deferral: &actionpolicy.ReceiptDeferral{Reason: "needs review", Method: actionpolicy.MethodHuman},
+		}
+		body := rt.outcomeReceipt(cfg, ActionRecordInput{}, actionpolicy.SessionState{}, ActionVerdict{}, done, actionpolicy.LedgerEntry{})
+		require.NotNil(t, body.Deferral)
+		require.True(t, body.Deferral.ResolvedAt.IsZero())
+	})
 }
 
 func TestRecheckAction_UsesBatchPending(t *testing.T) {
