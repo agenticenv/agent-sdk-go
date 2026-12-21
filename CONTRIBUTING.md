@@ -74,7 +74,7 @@ Keep your branch short and descriptive. Sync with `main` before opening a PR: `g
 task check
 ```
 
-Runs `fmt-check`, spell check, `task lint`, `task test`, `task build`, `task secrets-scan`, `task govuln`, and `task cli:check` (agctl lint/test/build) — local parity with the `sdk` / `agctl` CI jobs plus gitleaks/govulncheck from the **Security** workflow (coverage is CI-only; use `task test-coverage` locally if you want a report). `task govuln` sets `GOTOOLCHAIN` from each module's `go.mod` `toolchain` line so stdlib findings match CI. `task test` includes eval-harness Go tests; the full Promptfoo/DeepEval suite runs in CI and via `task eval-harness` (see below).
+Runs `fmt-check`, spell check, `task lint`, `task test`, `task coverage-patch`, `task build`, `task secrets-scan`, `task govuln`, and `task cli:check` (agctl lint/test/build) — local parity with the `sdk` / `agctl` CI jobs plus gitleaks/govulncheck from the **Security** workflow. `task coverage-patch` fails when changed production lines are below the Codecov 40% patch target. Use `task test-coverage` if you want the HTML report. `task govuln` sets `GOTOOLCHAIN` from each module's `go.mod` `toolchain` line so stdlib findings match CI. `task test` includes eval-harness Go tests; the full Promptfoo/DeepEval suite runs in CI and via `task eval-harness` (see below).
 
 If you only changed files under `cli/` (the `agctl` CLI, its own Go module), you can run just its checks: `task cli:check` (or `cd cli && task check`).
 
@@ -121,6 +121,9 @@ This runs `gofmt -s` check, `misspell`, `go vet`, and `golangci-lint`. Use when 
 ### 5. Generate coverage
 
 ```bash
+task coverage-patch
+# Fail if patch coverage vs main is below the Codecov 40% target
+
 task test-coverage
 # Open coverage.html in a browser
 ```
@@ -186,7 +189,7 @@ Using the SDK and ran into issues, unclear docs, or confusing behavior? **Raise 
 ## What Contributors Must Follow
 
 1. **Code quality**
-   - Run `task check` before submitting a PR (format, spell, lint, test, build, secrets scan, agctl checks). PRs must pass.
+   - Run `task check` before submitting a PR (format, spell, lint, test, patch coverage, build, secrets scan, agctl checks). PRs must pass.
    - Run `task examples:all` before submitting a PR to verify nothing in the example suite breaks (any code change — not only example edits). Requires Task, Docker, and LLM credentials — see [examples/README.md](examples/README.md).
    - New examples that support batch runs must be added to **`taskfiles/examples.yml`** (see §6).
    - Run `task tidy` before committing if you add or remove dependencies.

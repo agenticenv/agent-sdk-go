@@ -22,7 +22,12 @@ vars:
   # go.mod (e.g. go1.26.0) — the bare language version (go1.26) is not a valid toolchain name.
   # https://github.com/golang/go/issues/75031
   GO_TOOLCHAIN:
-    sh: awk '/^toolchain / { print $2; exit }' go.mod
+    sh: |
+      tc=$(awk '/^toolchain / { print $2; exit }' go.mod)
+      if [ -z "$tc" ]; then
+        tc=$(awk '/^go / { print "go" $2; exit }' go.mod)
+      fi
+      echo "$tc"
   GOTOOLCHAIN_COVERAGE: '{{.GO_TOOLCHAIN}}+auto'
 
 tasks:
@@ -45,12 +50,13 @@ tasks:
       - echo "==> Build complete"
 
   test:
-    desc: Run Go tests (pkg, internal, eval-harness runner)
+    desc: Run Go tests (pkg, internal, eval-harness runner, aarm-tests)
     cmds:
       - echo "==> Running tests..."
       - go test ./pkg/... -count=1
       - go test ./internal/... -count=1
       - go test ./eval-harness/... -count=1
+      - go test ./aarm-tests/... -count=1
       - echo "==> Tests complete"
 
   test-coverage:
@@ -64,6 +70,15 @@ tasks:
       - go tool cover -func=coverage.out | grep '^total:'
       - go tool cover -html=coverage.out -o coverage.html
       - 'echo "==> Coverage report: coverage.html"'
+
+  coverage-patch:
+    desc: Fail if patch coverage vs main is below the Codecov 40% target
+    env:
+      GOTOOLCHAIN: '{{.GOTOOLCHAIN_COVERAGE}}'
+    cmds:
+      - echo "==> Running tests with coverage..."
+      - go test ./... -count=1 -coverprofile=coverage.out
+      - ./scripts/coverage-patch.sh coverage.out
 
   fmt:
     desc: Format all Go files (gofmt -s -w)
@@ -178,13 +193,14 @@ tasks:
       - go run ./benchmarks/ -config benchmarks/config.yaml
       - echo "==> Benchmarks complete"
 
-  # Run before push: SDK lint/test/build + secrets + govuln + agctl (cli) — CI/security gates locally.
-  # Coverage is CI-only (`task test-coverage` when you want the report). If fmt-check fails, run `task fmt`.
+  # Run before push: SDK lint/test/build + patch coverage + secrets + govuln + agctl (cli) — CI/security gates locally.
+  # If fmt-check fails, run `task fmt`. Use `task test-coverage` for the HTML report.
   check:
-    desc: All CI/security gates locally (SDK lint/test/build + secrets + govuln + agctl)
+    desc: All CI/security gates locally (SDK lint/test/build + patch coverage + secrets + govuln + agctl)
     cmds:
       - task: lint
       - task: test
+      - task: coverage-patch
       - task: build
       - task: secrets-scan
       - task: govuln

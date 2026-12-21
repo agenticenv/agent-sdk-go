@@ -33,7 +33,7 @@
 - **Budget control** — cap token and cost spend per run; stop execution or require human-in-the-loop approval when limits are reached
 - **Lifecycle hooks** — middleware at LLM, tool, retrieval, and memory lifecycle points
 - **Guardrails** — built-in and custom input/output checks to redact sensitive content or block unsafe prompts and responses
-- **Action policy** — govern every tool call (allow, deny, modify, step up, or defer) with signed, verifiable audit receipts
+- **Action policy** — govern every tool call (allow, deny, modify, step up, or defer) with signed, verifiable audit receipts. Implements [AARM](https://aarm.dev) Core (R1-R6).
 - **Error control** — fallback LLM after a classified failure, one extra-iteration grant, per-tool circuit breaker
 - **Model selection** — dynamically route runs or individual LLM calls across registered providers and models
 - **Execution config** — per-operation timeouts and max attempts via `With*ExecutionConfig`
@@ -214,6 +214,10 @@ Config-driven benchmark runner — see [benchmarks/README.md](benchmarks/README.
 ## Eval Harness
 
 Evaluate agent quality with Promptfoo and DeepEval — locally or in CI. See [eval-harness/README.md](eval-harness/README.md)
+
+## AARM tests
+
+Self-written AARM Core (R1–R6) checks for action policy — locally or in CI. See [aarm-tests/README.md](aarm-tests/README.md)
 
 ## Development
 

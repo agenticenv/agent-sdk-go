@@ -475,6 +475,7 @@ func TestActionPolicy_SkippedAndFailedReceipts(t *testing.T) {
 		require.NotNil(t, got[0].Deferral)
 		require.Equal(t, "needs review", got[0].Deferral.Reason)
 		require.Equal(t, actionpolicy.MethodHuman, got[0].Deferral.Method)
+		require.False(t, got[0].Deferral.ResolvedAt.IsZero())
 		require.NotNil(t, got[0].Approval)
 		require.Equal(t, string(types.ApprovalRequestNameDeferral), got[0].Approval.Kind)
 		require.Equal(t, string(types.ApprovalStatusApproved), got[0].Approval.Status)

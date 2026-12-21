@@ -112,7 +112,8 @@
             "group": "Testing & Evaluation",
             "pages": [
               "testing/eval-harness",
-              "testing/benchmarks"
+              "testing/benchmarks",
+              "testing/aarm-tests"
             ]
           },
           {
