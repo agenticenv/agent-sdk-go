@@ -5,6 +5,8 @@ description: "Decide whether each tool call may run, and keep a signed record of
 
 An action policy decides what happens to each tool call the model emits, and signs a record of the decision and the outcome. Register it with [`WithActionPolicy`](/getting-started/configuration). An agent without that option keeps today's tool path.
 
+When registered, the action policy implements [AARM](https://aarm.dev) Core (R1-R6): every tool call is intercepted before execution, evaluated against policy with accumulated context, and resolved to one of five decisions (allow, deny, modify, step up, defer). Each decision gets a tamper-evident receipt bound to an agent identity. The AARM Core test cases live in [`aarm-tests/`](https://github.com/agenticenv/agent-sdk-go/tree/main/aarm-tests) and run with the SDK test suite. See [AARM tests](/testing/aarm-tests). Those tests are self-written from the published [Technical Testing](https://aarm.dev/conformance) descriptions. Passing them is not formal AARM conformance or certification.
+
 Guardrails still check only text. They do not see tool arguments or tool results. See [Guardrails](/features/guardrails).
 
 ## What is checked
@@ -125,13 +127,15 @@ if errors.Is(err, agent.ErrSessionConflict) {
 
 `errors.Is` matches these sentinels on the local, Temporal, and Restate runtimes. `ErrSessionConflict` means the stored ledger moved between the load and the save. It is not `ErrActionPolicyUnavailable`.
 
-## Requirements
+## AARM Core
 
-| | What you see |
-|---|---|
-| R1 | Every model tool call gets one decision and one outcome |
-| R2 | Allow, deny, modify, step up, and defer |
-| R3 | A deny continues the run. A signing or storage failure stops it |
-| R4 | Labels, identity, and prior calls are part of the decision |
-| R5 | Receipts are signed and can be verified |
-| R6 | A delegated run keeps the parent intent and returns its labels |
+When registered, the action policy implements [AARM](https://aarm.dev) Core (R1-R6). The self-written MUST checks are in [AARM tests](/testing/aarm-tests).
+
+| Req | AARM Core | SDK |
+|---|---|---|
+| R1 | Pre-execution interception | Every model tool call is decided before it runs |
+| R2 | Context accumulation | Prior actions, labels, and session context are kept for later decisions |
+| R3 | Policy evaluation with intent alignment | Rules can match the action and the user intent |
+| R4 | Five authorization decisions | Allow, deny, modify, step up, or defer |
+| R5 | Tamper-evident receipts | Each decision gets a signed receipt that can be verified |
+| R6 | Identity binding | Receipts are bound to the agent identity |

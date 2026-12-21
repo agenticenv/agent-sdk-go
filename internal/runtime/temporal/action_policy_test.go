@@ -185,6 +185,7 @@ func TestAgentWorkflow_ActionPolicy_DeferResolution(t *testing.T) {
 				require.Equal(t, actionpolicy.OutcomeExecuted, outcomes[0].Outcome.Status)
 				require.NotNil(t, outcomes[0].Deferral)
 				require.Equal(t, actionpolicy.MethodHuman, outcomes[0].Deferral.Method)
+				require.False(t, outcomes[0].Deferral.ResolvedAt.IsZero())
 				require.NotNil(t, outcomes[0].Approval)
 				require.Equal(t, string(types.ApprovalStatusApproved), outcomes[0].Approval.Status)
 				require.Equal(t, actionpolicy.MethodHuman, outcomes[0].Approval.Method)

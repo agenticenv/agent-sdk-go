@@ -481,6 +481,12 @@ func (rt *Runtime) outcomeReceipt(cfg actionpolicy.Config, in ActionRecordInput,
 	if verdict.Evaluated != "" && verdict.Evaluated != verdict.Result {
 		decision.EvaluatedResult = verdict.Evaluated
 	}
+	deferral := done.Deferral
+	if deferral != nil && deferral.ResolvedAt.IsZero() && !in.Now.IsZero() {
+		closed := *deferral
+		closed.ResolvedAt = in.Now.UTC()
+		deferral = &closed
+	}
 	return actionpolicy.Receipt{
 		Action: actionpolicy.ReceiptAction{
 			ID: verdict.ToolCallID, Tool: entry.Tool, Kind: entry.Kind, ArgsDigest: verdict.ArgsDigest, Timestamp: in.Now,
@@ -493,7 +499,7 @@ func (rt *Runtime) outcomeReceipt(cfg actionpolicy.Config, in ActionRecordInput,
 		Identity: receiptIdentity(cfg, in.Run, rt.AgentSpec.Name),
 		Decision: decision,
 		Approval: done.Approval,
-		Deferral: done.Deferral,
+		Deferral: deferral,
 		Outcome: &actionpolicy.ReceiptOutcome{
 			Status: done.Status, Cause: done.Cause, ExecutedArgsDigest: done.ExecutedArgsDigest,
 			ResultDigest: done.ResultDigest, DeliveredDigest: done.DeliveredDigest,

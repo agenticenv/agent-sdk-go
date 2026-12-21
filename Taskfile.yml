@@ -45,12 +45,13 @@ tasks:
       - echo "==> Build complete"
 
   test:
-    desc: Run Go tests (pkg, internal, eval-harness runner)
+    desc: Run Go tests (pkg, internal, eval-harness runner, aarm-tests)
     cmds:
       - echo "==> Running tests..."
       - go test ./pkg/... -count=1
       - go test ./internal/... -count=1
       - go test ./eval-harness/... -count=1
+      - go test ./aarm-tests/... -count=1
       - echo "==> Tests complete"
 
   test-coverage:
